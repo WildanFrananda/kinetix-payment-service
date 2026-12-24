@@ -65,10 +65,27 @@ public class BeanConfig {
 
     @Bean
     public TopUpLimits topUpLimits(
+        @Value("${kinetix.top-up.minimum-qris-amount}") BigDecimal minimumQrisAmount,
+        @Value("${kinetix.top-up.minimum-va-amount}") BigDecimal minimumVaAmount,
         @Value("${kinetix.top-up.maximum-amount}") BigDecimal maximumTopUp,
-        @Value("${kinetix.top-up.maximum-customer-balance}") BigDecimal maximumCustomerBalance
+        @Value("${kinetix.top-up.maximum-customer-balance}") BigDecimal maximumCustomerBalance,
+        @Value("${kinetix.top-up.va-admin-fee}") BigDecimal vaAdminFee,
+        @Value("${kinetix.top-up.qris-admin-fee-bps}") int qrisAdminFeeBps,
+        @Value("${kinetix.top-up.maximum-pending-count}") int maximumPendingCount,
+        @Value("${kinetix.top-up.va-expiry-minutes}") int vaExpiryMinutes,
+        @Value("${kinetix.top-up.qris-expiry-minutes}") int qrisExpiryMinutes
     ) {
-        return new TopUpLimits(maximumTopUp, maximumCustomerBalance);
+        return new TopUpLimits(
+            minimumQrisAmount,
+            minimumVaAmount,
+            maximumTopUp,
+            maximumCustomerBalance,
+            vaAdminFee,
+            qrisAdminFeeBps,
+            maximumPendingCount,
+            vaExpiryMinutes,
+            qrisExpiryMinutes
+        );
     }
 
     @Bean

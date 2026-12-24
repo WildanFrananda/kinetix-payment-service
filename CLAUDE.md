@@ -178,13 +178,28 @@ answered an empty 401 while identity's JWKS was unreachable: Spring renders thos
 `JsonConfiguration` holds the one `JsonMapper` on its own so that probe context can load the production mapper
 without the service beans.
 
-## Top-up limits, and top-ups set aside for a person
+## Top-up limits, fees, cancellation, and top-ups set aside for a person
 
 The user ruled on 2026-10-21: a customer top-up is at most IDR 2,000,000 and a customer wallet holds at most
 IDR 2,000,000 (`TOP_UP_MAXIMUM_AMOUNT`, `CUSTOMER_WALLET_MAXIMUM_BALANCE`, required, checked by `TopUpLimits`
-at start). Both are checked before Midtrans is called and refused with `422` and a `code`
-(`TOP_UP_AMOUNT_ABOVE_LIMIT`, `WALLET_BALANCE_LIMIT_EXCEEDED`). A replay is never refused by them: its first
-request already passed. They limit what enters from outside: merchant and driver wallets are not capped.
+at start). On 2026-12-23 the user extended the server-owned policy with required per-method minimums, additive
+buyer-paid admin fees, a single-active-pending cap, shorter Midtrans `custom_expiry` windows, and a buyer
+cancellation flow (`TOP_UP_MINIMUM_QRIS_AMOUNT=1000`, `TOP_UP_MINIMUM_VA_AMOUNT=20000`,
+`TOP_UP_VA_ADMIN_FEE=4500`, `TOP_UP_QRIS_ADMIN_FEE_BPS=70`, `TOP_UP_MAXIMUM_PENDING_COUNT=1`,
+`TOP_UP_VA_EXPIRY_MINUTES=120`, `TOP_UP_QRIS_EXPIRY_MINUTES=15`).
+
+- **Server-driven policy read**: `GET /api/v1/payment/wallet/customer/topup/policy` (`Cache-Control: no-store`,
+  customer role only, opens no wallet) returns the live per-method minimums, admin fee rules, expiry minutes,
+  supported VA banks, `maximumPendingCount`, `activePendingCount`, and `activePendingReferenceNumber`.
+- **Additive admin fees**: `amount` is the net Rupiah credited to the customer wallet; `admin_fee` is recorded
+  alongside it (`FLAT` for VA; `PERCENTAGE_BPS_CEIL` rounded up to whole Rupiah for QRIS). Midtrans is charged
+  `amount + admin_fee` (`totalAmount`), and settlement checks `gross_amount == amount + admin_fee` before
+  crediting `amount` to `customer_wallets` (so the customer liability ledger increases strictly by `amount`).
+- **422 policy refusals**: checked before Midtrans is called and refused with `422` and a `code` + `limit`
+  (`TOP_UP_AMOUNT_BELOW_MINIMUM`, `TOP_UP_AMOUNT_ABOVE_LIMIT`, `WALLET_BALANCE_LIMIT_EXCEEDED`,
+  `PENDING_TOP_UP_LIMIT_EXCEEDED` — the last also returns `referenceNumber` of the active pending top-up). A
+  replay is never refused by them: its first request already passed and keeps its recorded `admin_fee`. They
+  limit what enters from outside: merchant and driver wallets are not capped.
 
 **A refund credits in full, above the limit too** (the user's ruling, 2026-10-22). `RefundEscrow` and
 `RefundGoods` return the buyer's own money and never check the limit, so a customer wallet may hold more than
@@ -197,17 +212,22 @@ the limit. Until 2026-10-27 settlement checked the limit again, so a top-up alre
 was paid at Midtrans and set aside `NEEDS_ATTENTION` / `BALANCE_LIMIT_EXCEEDED` instead of credited
 (`aTopUpPaidAfterARefundFilledTheWalletIsCreditedInFull`).
 
-The room a top-up needs is the balance **plus every top-up of that customer still `PENDING`** plus this one.
-It is read under the wallet owner's advisory lock (`lockWalletOwner`, the lock settlement and escrow take), in
-the transaction that inserts the new `PENDING` row, and the gateway is called only after that commits. So of
-two top-ups started together whose sum crosses the limit, the second waits for the first's row and is refused
-`422` before Midtrans is called (`ofTwoTopUpsStartedTogetherWhoseSumCrossesTheLimitOnlyOneReachesTheGateway`).
-Until 2026-10-22 the check read the balance alone, so every top-up started before the first settled was
-charged, and the ones that no longer fitted were paid and set aside. The key is looked up again under the
-lock, so a retry that waited behind its own first attempt is replayed, not refused. A top-up stops counting
-when it leaves `PENDING`: settled (its amount is then in the balance), `FAILED`, `EXPIRED` or
-`NEEDS_ATTENTION`. An abandoned one holds its room until the gateway expires it and the notification or the
-sweep records that; there is no cancel.
+The room a top-up needs is the balance **plus every top-up of that customer still `PENDING`** plus this one,
+and the customer must have fewer than `maximumPendingCount` active `PENDING` top-ups. Both are read under the
+wallet owner's advisory lock (`lockWalletOwner`, the lock settlement and escrow take), in the transaction that
+inserts the new `PENDING` row, and the gateway is called only after that commits. So of two top-ups started
+together whose sum crosses the limit or that compete for the pending slot, the second waits for the first's row
+and is refused `422` before Midtrans is called. The key is looked up again under the lock, so a retry that
+waited behind its own first attempt is replayed, not refused. A top-up stops counting when it leaves `PENDING`:
+settled (its amount is then in the balance), `CANCELLED`, `FAILED`, `EXPIRED` or `NEEDS_ATTENTION`.
+
+**Buyer cancellation (`POST /api/v1/payment/wallet/customer/topup/{referenceNumber}/cancel`)**: calls Midtrans
+`POST /v2/{referenceNumber}/cancel` outside the DB lock and marks the row `CANCELLED` only after Midtrans
+confirms `transaction_status: "cancel"`. Repeating cancel on an already `CANCELLED` top-up is idempotent
+(`200`). If Midtrans refuses with `412` (already settled/expired/cancelled), payment reconciles via `statusOf`
+so a payment that landed during cancel is credited in full, then answers `409 TOP_UP_NOT_CANCELLABLE` with the
+terminal `status` (or `200` if Midtrans confirmed `cancel`). On `404`/5xx/timeout, the row stays `PENDING` and
+answers `503`.
 
 A settlement that cannot be credited is never left `PENDING`: it becomes
 `NEEDS_ATTENTION` with an `attention_reason`, leaves the sweep (which reads only `PENDING`), logs an error and
@@ -303,3 +323,23 @@ The matching trap is lowering `mem_limit` instead: the heap cap scales down with
 non-heap does not, so the margin narrows and an OOM kill becomes *more* likely, not less. Tune the
 percentage, not the limit. Infrastructure's side of this is
 `kinetix-infrastructure/docs/KUBERNETES.md` §4.
+
+## Structured HTTP access logs, startup warmup, and PostgreSQL query bounds
+
+- **HTTP access logs (`HttpRequestMetricsFilter`)**: every non-probe HTTP request emits a structured
+  JSON log line with `http_method`, `http_route`, `http_status`, `duration_ms`, and `request_id`
+  (from `RequestIdFilter` MDC), logging at `WARN` for `status >= 500` or latency `>= 1000ms` and `INFO`
+  otherwise. Healthy fast scrapes on `/health`, `/health/ready`, and `/metrics` stay silent to avoid log
+  churn, while slow or failing probes are still logged.
+- **Startup warmup (`PaymentWarmup` + `spring.mvc.servlet.load-on-startup=1`)**: `DispatcherServlet`
+  initializes eagerly at startup instead of lazily on the first buyer request. On `ApplicationReadyEvent`
+  (skipped under `@Profile("migrate")`), `PaymentWarmup` prefetches identity's JWKS via
+  `RateLimitedKeys#prefetch`, primes `JsonMapper` serializers/deserializers for wallet and top-up DTOs,
+  and executes a read-only `customer_wallets` probe query. Failures are logged at `WARN` and never block
+  startup.
+- **PostgreSQL / Hikari bounds (`application.yml`, `application-migrate.yml`)**: Hikari keeps idle
+  connections validated (`keepalive-time: 30000`) and bounds JDBC `connectTimeout` (`3s`),
+  `tcpKeepAlive: true`, `statement_timeout` (`8000ms` runtime; overridden to `120000ms` in `migrate` and
+  per-transaction `SET LOCAL statement_timeout = '120s'` in `PostgresLiabilitySnapshot`), and
+  `socketTimeout: 130` (strictly above the 120s snapshot timeout so snapshots complete safely while
+  half-open TCP stalls stay bounded).

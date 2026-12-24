@@ -4,6 +4,8 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import com.kinetix.payment.domain.exception.InvalidArgumentException;
+import com.kinetix.payment.domain.gateway.GatewayCancel;
+import com.kinetix.payment.domain.gateway.GatewayCancelOutcome;
 import com.kinetix.payment.domain.gateway.GatewayCharge;
 import com.kinetix.payment.domain.gateway.GatewayChargeOutcome;
 import com.kinetix.payment.domain.gateway.GatewayChargeRequest;
@@ -139,6 +141,35 @@ public class MidtransPaymentGatewayAdapter implements PaymentGatewayPort {
     }
 
     @Override
+    public GatewayCancel cancel(String referenceNumber) {
+        HttpResponse<String> response;
+        try {
+            response = httpClient.send(
+                request("/v2/" + URLEncoder.encode(referenceNumber, StandardCharsets.UTF_8) + "/cancel")
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+        } catch (HttpTimeoutException timeout) {
+            return unknownCancel(
+                null,
+                "Midtrans did not answer a cancel request within " + requestTimeout.toMillis() + "ms"
+            );
+        } catch (IOException unreachable) {
+            return unknownCancel(
+                null,
+                "Midtrans could not be reached for a cancel request ("
+                    + unreachable.getClass().getSimpleName() + ")"
+            );
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return unknownCancel(null, "interrupted while asking Midtrans to cancel");
+        }
+
+        return classifyCancel(response);
+    }
+
+    @Override
     public PaymentInstructions instructionsFrom(String gatewayResponse) {
         JsonNode json = parse(gatewayResponse);
         return json == null ? PaymentInstructions.none() : instructionsOf(json);
@@ -182,7 +213,8 @@ public class MidtransPaymentGatewayAdapter implements PaymentGatewayPort {
                 yield fraud.equals("deny") ? GatewaySettlement.FAILED : GatewaySettlement.PENDING;
             }
             case "pending", "authorize" -> GatewaySettlement.PENDING;
-            case "deny", "cancel", "failure" -> GatewaySettlement.FAILED;
+            case "cancel" -> GatewaySettlement.CANCELLED;
+            case "deny", "failure" -> GatewaySettlement.FAILED;
             case "expire" -> GatewaySettlement.EXPIRED;
             default -> GatewaySettlement.UNKNOWN;
         };
@@ -221,6 +253,17 @@ public class MidtransPaymentGatewayAdapter implements PaymentGatewayPort {
                 request.grossAmountRupiah()
             )
         );
+        if (request.expiryMinutes() > 0) {
+            body.put(
+                "custom_expiry",
+                Map.of(
+                    "expiry_duration",
+                    request.expiryMinutes(),
+                    "unit",
+                    "minute"
+                )
+            );
+        }
         return body;
     }
 
@@ -320,6 +363,63 @@ public class MidtransPaymentGatewayAdapter implements PaymentGatewayPort {
             settlement == GatewaySettlement.UNKNOWN
                 ? "transaction_status '" + transactionStatus + "' is not a state a top-up can act on"
                 : null
+        );
+    }
+
+    private GatewayCancel classifyCancel(HttpResponse<String> response) {
+        int http = response.statusCode();
+        String body = response.body();
+        JsonNode json = parse(body);
+        if (json == null) {
+            return unknownCancel(body, "Midtrans answered a cancel request with a body that is not a JSON object");
+        }
+
+        int code = statusCodeOf(json, http);
+        if (http >= 500 || code >= 500) {
+            return unknownCancel(
+                body,
+                "Midtrans reported a server error to a cancel request (HTTP " + http + ", status_code " + code + ")"
+            );
+        }
+
+        if (code == 404) {
+            return new GatewayCancel(
+                GatewayCancelOutcome.NOT_FOUND,
+                null,
+                body,
+                "Midtrans has no transaction under this order id"
+            );
+        }
+
+        if (code == 412) {
+            return new GatewayCancel(
+                GatewayCancelOutcome.CANNOT_CANCEL,
+                text(json, "transaction_id"),
+                body,
+                "Midtrans refused to modify the transaction status (412): " + text(json, "status_message")
+            );
+        }
+
+        if (isSuccess(http) && isSuccess(code)) {
+            String transactionStatus = text(json, "transaction_status");
+            if ("cancel".equalsIgnoreCase(transactionStatus)) {
+                return new GatewayCancel(
+                    GatewayCancelOutcome.CANCELLED,
+                    text(json, "transaction_id"),
+                    body,
+                    null
+                );
+            }
+
+            return unknownCancel(
+                body,
+                "Midtrans answered cancel with HTTP " + http + " but transaction_status '" + transactionStatus + "'"
+            );
+        }
+
+        return unknownCancel(
+            body,
+            "Midtrans answered cancel with HTTP " + http + " and status_code " + code
         );
     }
 
@@ -426,5 +526,9 @@ public class MidtransPaymentGatewayAdapter implements PaymentGatewayPort {
 
     private static GatewayStatus unknownStatus(String body, String detail) {
         return new GatewayStatus(GatewaySettlement.UNKNOWN, null, null, body, detail);
+    }
+
+    private static GatewayCancel unknownCancel(String body, String detail) {
+        return new GatewayCancel(GatewayCancelOutcome.UNKNOWN, null, body, detail);
     }
 }

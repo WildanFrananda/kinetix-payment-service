@@ -11,7 +11,10 @@ import com.kinetix.payment.domain.exception.GatewayRefusedException;
 import com.kinetix.payment.domain.exception.GatewayUnavailableException;
 import com.kinetix.payment.domain.exception.IdempotencyConflictException;
 import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
+import com.kinetix.payment.domain.exception.TopUpNotCancellableException;
 import com.kinetix.payment.domain.exception.TopUpNotFoundException;
+import com.kinetix.payment.domain.gateway.GatewayCancel;
+import com.kinetix.payment.domain.gateway.GatewayCancelOutcome;
 import com.kinetix.payment.domain.gateway.GatewayCharge;
 import com.kinetix.payment.domain.gateway.GatewayChargeOutcome;
 import com.kinetix.payment.domain.gateway.GatewayChargeRequest;
@@ -63,6 +66,13 @@ class TopUpServiceTest {
     private static final String KEY = "topup:7c1e2f0a";
     private static final String REFERENCE = "TOPUP-ref";
     private static final BigDecimal AMOUNT = new BigDecimal("50000.00");
+    private static final BigDecimal QRIS_MIN = new BigDecimal("1000");
+    private static final BigDecimal VA_MIN = new BigDecimal("20000");
+    private static final BigDecimal VA_FEE = new BigDecimal("4500.00");
+    private static final int QRIS_FEE_BPS = 70;
+    private static final int MAX_PENDING = 1;
+    private static final int VA_EXPIRY_MINUTES = 120;
+    private static final int QRIS_EXPIRY_MINUTES = 15;
     private static final String VA_RESPONSE = "{\"status_code\":\"201\",\"transaction_status\":\"pending\"}";
     private static final BigDecimal LIMIT = new BigDecimal("2000000");
     private static final Duration GRACE = Duration.ofHours(1);
@@ -97,6 +107,8 @@ class TopUpServiceTest {
         when(customerWallets.save(any())).thenAnswer(call -> call.getArgument(0));
         when(transactions.findByPrincipalIdAndIdempotencyKey(any(), any())).thenReturn(Optional.empty());
         when(transactions.pendingTopUpTotal(any())).thenReturn(BigDecimal.ZERO);
+        when(transactions.pendingTopUpCount(any())).thenReturn(0L);
+        when(transactions.findActivePendingTopUpReference(any())).thenReturn(Optional.empty());
 
         service = new TopUpService(
             transactions,
@@ -104,7 +116,17 @@ class TopUpServiceTest {
             gateway,
             transactionRunner,
             advisoryLock,
-            new TopUpLimits(LIMIT, LIMIT),
+            new TopUpLimits(
+                QRIS_MIN,
+                VA_MIN,
+                LIMIT,
+                LIMIT,
+                VA_FEE.stripTrailingZeros(),
+                QRIS_FEE_BPS,
+                MAX_PENDING,
+                VA_EXPIRY_MINUTES,
+                QRIS_EXPIRY_MINUTES
+            ),
             alarm
         );
     }
@@ -140,16 +162,92 @@ class TopUpServiceTest {
     }
 
     @Test
-    void theChargeCarriesTheWholeRupiahAmountAndTheBank() {
+    void theChargeCarriesTheWholeRupiahGrossAmountAdminFeeBankAndCustomExpiry() {
         when(gateway.charge(any())).thenReturn(accepted());
 
-        service.requestTopUp(vaTopUp());
+        TopUpOutcome outcome = service.requestTopUp(vaTopUp());
 
         ArgumentCaptor<GatewayChargeRequest> sent = ArgumentCaptor.forClass(GatewayChargeRequest.class);
         verify(gateway).charge(sent.capture());
-        assertEquals(50000L, sent.getValue().grossAmountRupiah());
+        assertEquals(54500L, sent.getValue().grossAmountRupiah());
         assertEquals(VirtualAccountBank.BCA, sent.getValue().bank());
+        assertEquals(VA_EXPIRY_MINUTES, sent.getValue().expiryMinutes());
         assertTrue(sent.getValue().referenceNumber().startsWith("TOPUP-"));
+        assertEquals(0, AMOUNT.compareTo(outcome.transaction().amount()));
+        assertEquals(0, VA_FEE.compareTo(outcome.transaction().adminFee()));
+        assertEquals(0, new BigDecimal("54500.00").compareTo(outcome.transaction().totalChargedAmount()));
+    }
+
+    @Test
+    void aQrisChargeAddsCeilingBasisPointsFeeAndUsesQrisExpiry() {
+        when(gateway.charge(any())).thenReturn(accepted());
+
+        TopUpOutcome outcome = service.requestTopUp(
+            new TopUpCommand(CUSTOMER, KEY, new BigDecimal("1001"), PaymentMethod.MIDTRANS_QRIS, null)
+        );
+
+        ArgumentCaptor<GatewayChargeRequest> sent = ArgumentCaptor.forClass(GatewayChargeRequest.class);
+        verify(gateway).charge(sent.capture());
+        assertEquals(1009L, sent.getValue().grossAmountRupiah());
+        assertNull(sent.getValue().bank());
+        assertEquals(QRIS_EXPIRY_MINUTES, sent.getValue().expiryMinutes());
+        assertEquals(0, new BigDecimal("1001.00").compareTo(outcome.transaction().amount()));
+        assertEquals(0, new BigDecimal("8.00").compareTo(outcome.transaction().adminFee()));
+        assertEquals(0, new BigDecimal("1009.00").compareTo(outcome.transaction().totalChargedAmount()));
+    }
+
+    @Test
+    void aTopUpBelowTheMethodsMinimumIsRefusedWithTheMethodsMinimumLimit() {
+        TopUpLimitExceededException vaRefused = assertThrows(
+            TopUpLimitExceededException.class,
+            () -> service.requestTopUp(vaTopUp(new BigDecimal("19999")))
+        );
+        assertEquals(TopUpLimitExceededException.TOP_UP_AMOUNT_BELOW_MINIMUM, vaRefused.code());
+        assertEquals(0, VA_MIN.compareTo(vaRefused.limit()));
+
+        TopUpLimitExceededException qrisRefused = assertThrows(
+            TopUpLimitExceededException.class,
+            () -> service.requestTopUp(
+                new TopUpCommand(CUSTOMER, KEY, new BigDecimal("999"), PaymentMethod.MIDTRANS_QRIS, null)
+            )
+        );
+        assertEquals(TopUpLimitExceededException.TOP_UP_AMOUNT_BELOW_MINIMUM, qrisRefused.code());
+        assertEquals(0, QRIS_MIN.compareTo(qrisRefused.limit()));
+
+        verifyNoInteractions(gateway);
+        verify(transactions, never()).save(any());
+    }
+
+    @Test
+    void aCustomerAtThePendingTopUpLimitIsRefusedWithTheActivePendingReference() {
+        when(transactions.pendingTopUpCount(CUSTOMER)).thenReturn(1L);
+        when(transactions.findActivePendingTopUpReference(CUSTOMER)).thenReturn(Optional.of("TOPUP-active-1"));
+
+        TopUpLimitExceededException refused = assertThrows(
+            TopUpLimitExceededException.class,
+            () -> service.requestTopUp(vaTopUp())
+        );
+
+        assertEquals(TopUpLimitExceededException.PENDING_TOP_UP_COUNT, refused.code());
+        assertEquals(0, BigDecimal.ONE.compareTo(refused.limit()));
+        assertEquals("TOPUP-active-1", refused.referenceNumber());
+        verifyNoInteractions(gateway);
+        verify(transactions, never()).save(any());
+    }
+
+    @Test
+    void policyForReportsLimitsAndActivePendingStateWithoutOpeningAWallet() {
+        when(transactions.pendingTopUpCount(CUSTOMER)).thenReturn(1L);
+        when(transactions.findActivePendingTopUpReference(CUSTOMER)).thenReturn(Optional.of("TOPUP-active-1"));
+
+        TopUpPolicySnapshot snapshot = service.policyFor(CUSTOMER);
+
+        assertEquals(0, VA_MIN.compareTo(snapshot.limits().minimumVaAmount()));
+        assertEquals(0, QRIS_MIN.compareTo(snapshot.limits().minimumQrisAmount()));
+        assertEquals(MAX_PENDING, snapshot.limits().maximumPendingCount());
+        assertEquals(1L, snapshot.activePendingCount());
+        assertEquals("TOPUP-active-1", snapshot.activePendingReferenceNumber());
+        verifyNoInteractions(customerWallets, gateway);
     }
 
     @Test
@@ -312,7 +410,7 @@ class TopUpServiceTest {
     @Test
     void aSettledTopUpCreditsTheRecordedAmountOnceInsideOneLockedTransaction() {
         recorded(charged(REFERENCE, AMOUNT));
-        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
         when(customerWallets.findByCustomerPrincipalIdForUpdate(CUSTOMER))
             .thenReturn(Optional.of(CustomerWallet.createInitial(CUSTOMER).topUp(new BigDecimal("1000.00"))));
         AtomicBoolean lockedInsideATransaction = new AtomicBoolean(false);
@@ -339,7 +437,7 @@ class TopUpServiceTest {
     @Test
     void aSettlementForADifferentAmountIsSetAsideForAttentionAndCreditsNothing() {
         recorded(charged(REFERENCE, AMOUNT));
-        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "5000000.00"));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
 
         SettlementOutcome outcome = service.settle(REFERENCE);
 
@@ -366,7 +464,7 @@ class TopUpServiceTest {
         when(transactions.findByReferenceNumberForUpdate(REFERENCE)).thenReturn(Optional.of(
             charged(REFERENCE, AMOUNT).concludedAs(TransactionStatus.SUCCESS, "mid-tx-1", "{}")
         ));
-        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
 
         SettlementOutcome outcome = service.settle(REFERENCE);
 
@@ -377,7 +475,7 @@ class TopUpServiceTest {
     @Test
     void aPaymentStillPendingChangesNothing() {
         recorded(charged(REFERENCE, AMOUNT));
-        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.PENDING, "50000.00"));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.PENDING, "54500.00"));
 
         SettlementOutcome outcome = service.settle(REFERENCE);
 
@@ -389,13 +487,122 @@ class TopUpServiceTest {
     @Test
     void anExpiredPaymentIsRecordedAndCreditsNothing() {
         recorded(charged(REFERENCE, AMOUNT));
-        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.EXPIRED, "50000.00"));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.EXPIRED, "54500.00"));
 
         SettlementOutcome outcome = service.settle(REFERENCE);
 
         assertEquals(TransactionStatus.EXPIRED, outcome.transaction().status());
         assertFalse(outcome.credited());
         verify(customerWallets, never()).save(any());
+    }
+
+    @Test
+    void aCancelledPaymentFromGatewayStatusIsRecordedAsCancelledAndCreditsNothing() {
+        recorded(charged(REFERENCE, AMOUNT));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.CANCELLED, "54500.00"));
+
+        SettlementOutcome outcome = service.settle(REFERENCE);
+
+        assertEquals(TransactionStatus.CANCELLED, outcome.transaction().status());
+        assertFalse(outcome.credited());
+        verify(customerWallets, never()).save(any());
+    }
+
+    @Test
+    void cancelTopUpCancelsAtMidtransAndMarksTheRowCancelledUnderTheWalletLock() {
+        recorded(charged(REFERENCE, AMOUNT));
+        when(gateway.cancel(REFERENCE)).thenReturn(
+            new GatewayCancel(GatewayCancelOutcome.CANCELLED, "mid-tx-1", "{\"transaction_status\":\"cancel\"}", null)
+        );
+
+        TopUpOutcome outcome = service.cancelTopUp(CUSTOMER, REFERENCE);
+
+        assertEquals(TransactionStatus.CANCELLED, outcome.transaction().status());
+        assertEquals(PaymentInstructions.none(), outcome.instructions());
+        InOrder order = inOrder(gateway, advisoryLock, transactions);
+        order.verify(gateway).cancel(REFERENCE);
+        order.verify(advisoryLock).lockWalletOwner(CUSTOMER);
+        order.verify(transactions).findByReferenceNumberForUpdate(REFERENCE);
+        order.verify(transactions).save(argThat((PaymentTransaction t) -> t.status() == TransactionStatus.CANCELLED));
+    }
+
+    @Test
+    void cancelTopUpIsIdempotentWhenAlreadyCancelled() {
+        recorded(charged(REFERENCE, AMOUNT).concludedAs(TransactionStatus.CANCELLED, "mid-tx-1", "{}"));
+
+        TopUpOutcome outcome = service.cancelTopUp(CUSTOMER, REFERENCE);
+
+        assertEquals(TransactionStatus.CANCELLED, outcome.transaction().status());
+        verifyNoInteractions(gateway, advisoryLock);
+    }
+
+    @Test
+    void cancelTopUpRefusesAlreadySettledTopUpWithoutCallingGateway() {
+        recorded(charged(REFERENCE, AMOUNT).concludedAs(TransactionStatus.SUCCESS, "mid-tx-1", "{}"));
+
+        TopUpNotCancellableException refused = assertThrows(
+            TopUpNotCancellableException.class,
+            () -> service.cancelTopUp(CUSTOMER, REFERENCE)
+        );
+
+        assertEquals(TransactionStatus.SUCCESS, refused.currentStatus());
+        assertEquals(REFERENCE, refused.referenceNumber());
+        verifyNoInteractions(gateway);
+    }
+
+    @Test
+    void cancelTopUpReconcilesAndCreditsWhenMidtransReportsCannotCancelBecauseBuyerPaid() {
+        recorded(charged(REFERENCE, AMOUNT));
+        when(gateway.cancel(REFERENCE)).thenReturn(
+            new GatewayCancel(GatewayCancelOutcome.CANNOT_CANCEL, "mid-tx-1", "{\"status_code\":\"412\"}", "412")
+        );
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
+        when(customerWallets.findByCustomerPrincipalIdForUpdate(CUSTOMER))
+            .thenReturn(Optional.of(CustomerWallet.createInitial(CUSTOMER)));
+
+        TopUpNotCancellableException refused = assertThrows(
+            TopUpNotCancellableException.class,
+            () -> service.cancelTopUp(CUSTOMER, REFERENCE)
+        );
+
+        assertEquals(TransactionStatus.SUCCESS, refused.currentStatus());
+        assertEquals(TransactionStatus.SUCCESS, rows.get(REFERENCE).status());
+        verify(customerWallets).save(argThat((CustomerWallet w) -> w.balance().compareTo(AMOUNT) == 0));
+    }
+
+    @Test
+    void cancelTopUpReturnsCancelledWhen412ReconcilesToAlreadyCancelledAtMidtrans() {
+        recorded(charged(REFERENCE, AMOUNT));
+        when(gateway.cancel(REFERENCE)).thenReturn(
+            new GatewayCancel(GatewayCancelOutcome.CANNOT_CANCEL, "mid-tx-1", "{\"status_code\":\"412\"}", "412")
+        );
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.CANCELLED, "54500.00"));
+
+        TopUpOutcome outcome = service.cancelTopUp(CUSTOMER, REFERENCE);
+
+        assertEquals(TransactionStatus.CANCELLED, outcome.transaction().status());
+        assertEquals(TransactionStatus.CANCELLED, rows.get(REFERENCE).status());
+    }
+
+    @Test
+    void cancelTopUpLeavesPendingAndThrowsUnavailableWhenGatewayCannotConfirm() {
+        recorded(charged(REFERENCE, AMOUNT));
+        when(gateway.cancel(REFERENCE)).thenReturn(
+            new GatewayCancel(GatewayCancelOutcome.UNKNOWN, null, null, "timeout")
+        );
+
+        assertThrows(GatewayUnavailableException.class, () -> service.cancelTopUp(CUSTOMER, REFERENCE));
+
+        assertEquals(TransactionStatus.PENDING, rows.get(REFERENCE).status());
+        verify(transactions, never()).save(any());
+    }
+
+    @Test
+    void cancelTopUpIsOnlyAllowedForTheOwningCustomer() {
+        recorded(charged(REFERENCE, AMOUNT));
+
+        assertThrows(TopUpNotFoundException.class, () -> service.cancelTopUp("someone-else", REFERENCE));
+        verifyNoInteractions(gateway);
     }
 
     @Test
@@ -446,6 +653,7 @@ class TopUpServiceTest {
                     TransactionType.CHECKOUT_PAYMENT,
                     PaymentMethod.INTERNAL_WALLET,
                     AMOUNT,
+                    BigDecimal.ZERO,
                     TransactionStatus.SUCCESS,
                     null,
                     Instant.now(),
@@ -464,8 +672,8 @@ class TopUpServiceTest {
     @Test
     void theSweepAsksTheGatewayAboutEachStaleTopUpAndCreditsTheOnesThatWerePaid() {
         stale(pendingTopUp("TOPUP-a"), pendingTopUp("TOPUP-b"));
-        when(gateway.statusOf("TOPUP-a")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
-        when(gateway.statusOf("TOPUP-b")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
+        when(gateway.statusOf("TOPUP-a")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
+        when(gateway.statusOf("TOPUP-b")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
         when(customerWallets.findByCustomerPrincipalIdForUpdate(CUSTOMER))
             .thenReturn(Optional.of(CustomerWallet.createInitial(CUSTOMER)));
 
@@ -483,7 +691,7 @@ class TopUpServiceTest {
     void aTopUpTheGatewayCannotBeAskedAboutDoesNotStopTheRestOfTheSweep() {
         stale(pendingTopUp("TOPUP-unreachable"), pendingTopUp("TOPUP-paid"));
         when(gateway.statusOf("TOPUP-unreachable")).thenReturn(gatewaySays(GatewaySettlement.UNKNOWN, null));
-        when(gateway.statusOf("TOPUP-paid")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
+        when(gateway.statusOf("TOPUP-paid")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
         when(customerWallets.findByCustomerPrincipalIdForUpdate(CUSTOMER))
             .thenReturn(Optional.of(CustomerWallet.createInitial(CUSTOMER)));
 
@@ -502,7 +710,7 @@ class TopUpServiceTest {
     void aTopUpTheGatewayDisagreesAboutDoesNotStopTheRestOfTheSweep() {
         stale(pendingTopUp("TOPUP-mismatch"), pendingTopUp("TOPUP-paid"));
         when(gateway.statusOf("TOPUP-mismatch")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "1.00"));
-        when(gateway.statusOf("TOPUP-paid")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
+        when(gateway.statusOf("TOPUP-paid")).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
         when(customerWallets.findByCustomerPrincipalIdForUpdate(CUSTOMER))
             .thenReturn(Optional.of(CustomerWallet.createInitial(CUSTOMER)));
 
@@ -703,7 +911,7 @@ class TopUpServiceTest {
     void aPaidTopUpIsCreditedInFullEvenWhenARefundFilledTheWalletWhileItAwaitedPayment() {
         recorded(charged(REFERENCE, AMOUNT));
         walletHolds("1980000.00");
-        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "50000.00"));
+        when(gateway.statusOf(REFERENCE)).thenReturn(gatewaySays(GatewaySettlement.SETTLED, "54500.00"));
 
         SettlementOutcome outcome = service.settle(REFERENCE);
 
@@ -722,7 +930,7 @@ class TopUpServiceTest {
 
         TopUpLimitExceededException refused = assertThrows(
             TopUpLimitExceededException.class,
-            () -> service.requestTopUp(vaTopUp(new BigDecimal("1000")))
+            () -> service.requestTopUp(vaTopUp(VA_MIN))
         );
 
         assertEquals(TopUpLimitExceededException.WALLET_BALANCE, refused.code());
@@ -923,7 +1131,8 @@ class TopUpServiceTest {
             KEY,
             PaymentMethod.MIDTRANS_VA,
             VirtualAccountBank.BCA,
-            amount
+            amount,
+            VA_FEE
         )
             .withGatewayResponse("mid-tx-1", VA_RESPONSE);
     }
@@ -942,6 +1151,7 @@ class TopUpServiceTest {
             transaction.type(),
             transaction.method(),
             transaction.amount(),
+            transaction.adminFee(),
             transaction.status(),
             transaction.gatewayResponse(),
             Instant.now().minus(age),

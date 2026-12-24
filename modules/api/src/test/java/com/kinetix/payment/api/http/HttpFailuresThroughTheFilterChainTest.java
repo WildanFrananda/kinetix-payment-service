@@ -10,7 +10,9 @@ import static org.mockito.Mockito.when;
 import com.kinetix.payment.application.TopUpService;
 import com.kinetix.payment.application.WalletService;
 import com.kinetix.payment.domain.exception.InvalidArgumentException;
+import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus;
 import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
+import com.kinetix.payment.domain.exception.TopUpNotCancellableException;
 import com.kinetix.payment.domain.port.PaymentGatewayPort;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -121,14 +123,14 @@ class HttpFailuresThroughTheFilterChainTest {
     }
 
     @Test
-    void aTopUpBelowTheMinimumIs400AndSaysWhy() throws Exception {
+    void aTopUpWithANonPositiveAmountIs400AndSaysWhy() throws Exception {
         HttpResponse<String> response = send(
-            topUpWith("{\"amount\": 10, \"paymentMethod\": \"MIDTRANS_VA\", \"bank\": \"BCA\"}")
+            topUpWith("{\"amount\": 0, \"paymentMethod\": \"MIDTRANS_VA\", \"bank\": \"BCA\"}")
         );
 
         JsonNode body = assertRefusal(response, 400);
         assertTrue(
-            body.get("error").asString().contains("Minimum top-up amount is IDR 1,000"),
+            body.get("error").asString().contains("Amount must be positive"),
             "the refusal does not say why: " + response.body()
         );
         verifyNoInteractions(topUpService);
@@ -347,6 +349,45 @@ class HttpFailuresThroughTheFilterChainTest {
         JsonNode body = assertRefusal(response, 422);
         assertEquals("WALLET_BALANCE_LIMIT_EXCEEDED", body.get("code").asString(), response.body());
         assertEquals("2000000", body.get("limit").asString(), response.body());
+    }
+
+    @Test
+    void aTopUpBlockedByActivePendingLimitIs422WithTheActiveReferenceNumber() throws Exception {
+        when(topUpService.requestTopUp(any())).thenThrow(
+            new TopUpLimitExceededException(
+                TopUpLimitExceededException.PENDING_TOP_UP_COUNT,
+                BigDecimal.ONE,
+                "TOPUP-active-9",
+                "you already have a top-up awaiting payment; pay or cancel it before starting another"
+            )
+        );
+
+        HttpResponse<String> response = send(topUpWith(TOP_UP_BODY));
+
+        JsonNode body = assertRefusal(response, 422);
+        assertEquals("PENDING_TOP_UP_LIMIT_EXCEEDED", body.get("code").asString(), response.body());
+        assertEquals("1", body.get("limit").asString(), response.body());
+        assertEquals("TOPUP-active-9", body.get("referenceNumber").asString(), response.body());
+    }
+
+    @Test
+    void cancellingASettledTopUpIs409WithStatusThroughTheFilterChain() throws Exception {
+        when(topUpService.cancelTopUp(CUSTOMER, "TOPUP-paid-1")).thenThrow(
+            new TopUpNotCancellableException(
+                "TOPUP-paid-1",
+                TransactionStatus.SUCCESS,
+                "top-up TOPUP-paid-1 is already SUCCESS and cannot be cancelled"
+            )
+        );
+
+        HttpResponse<String> response = send(
+            signedIn(TOP_UP + "/TOPUP-paid-1/cancel").POST(HttpRequest.BodyPublishers.noBody())
+        );
+
+        JsonNode body = assertRefusal(response, 409);
+        assertEquals("TOP_UP_NOT_CANCELLABLE", body.get("code").asString(), response.body());
+        assertEquals("TOPUP-paid-1", body.get("referenceNumber").asString(), response.body());
+        assertEquals("SUCCESS", body.get("status").asString(), response.body());
     }
 
     private JsonNode assertRefusal(HttpResponse<String> response, int status) {

@@ -1,5 +1,6 @@
 package com.kinetix.payment.api.controller;
 
+import com.kinetix.payment.api.dto.TopUpPolicyResponse;
 import com.kinetix.payment.api.dto.TopUpRequest;
 import com.kinetix.payment.api.dto.TopUpResponse;
 import com.kinetix.payment.api.dto.WalletResponse;
@@ -12,6 +13,7 @@ import com.kinetix.payment.domain.entity.CustomerWallet;
 import com.kinetix.payment.domain.entity.DriverWallet;
 import com.kinetix.payment.domain.entity.MerchantWallet;
 import jakarta.validation.Valid;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -35,6 +37,14 @@ public class WalletController {
         CustomerWallet wallet = walletService.findCustomerWallet(caller.principalId())
             .orElseGet(() -> CustomerWallet.createInitial(caller.principalId()));
         return ResponseEntity.ok(WalletResponse.fromCustomer(wallet));
+    }
+
+    @GetMapping("/customer/topup/policy")
+    public ResponseEntity<TopUpPolicyResponse> getCustomerTopUpPolicy(@AuthenticationPrincipal Jwt jwt) {
+        AccessClaims caller = require(jwt, AccessClaims.CUSTOMER);
+        return ResponseEntity.ok()
+            .cacheControl(CacheControl.noStore())
+            .body(TopUpPolicyResponse.from(topUpService.policyFor(caller.principalId())));
     }
 
     @PostMapping("/customer/topup")
@@ -65,6 +75,15 @@ public class WalletController {
     ) {
         AccessClaims caller = require(jwt, AccessClaims.CUSTOMER);
         return TopUpResponse.from(topUpService.findTopUp(caller.principalId(), referenceNumber));
+    }
+
+    @PostMapping("/customer/topup/{referenceNumber}/cancel")
+    public TopUpResponse cancelCustomerTopUp(
+        @AuthenticationPrincipal Jwt jwt,
+        @PathVariable String referenceNumber
+    ) {
+        AccessClaims caller = require(jwt, AccessClaims.CUSTOMER);
+        return TopUpResponse.from(topUpService.cancelTopUp(caller.principalId(), referenceNumber));
     }
 
     @GetMapping("/merchant/balance")

@@ -2,13 +2,19 @@ package com.kinetix.payment.api.controller;
 
 import com.kinetix.payment.api.config.GlobalExceptionHandler;
 import com.kinetix.payment.application.TopUpCommand;
+import com.kinetix.payment.application.TopUpLimits;
 import com.kinetix.payment.application.TopUpOutcome;
+import com.kinetix.payment.application.TopUpPolicySnapshot;
 import com.kinetix.payment.application.TopUpService;
 import com.kinetix.payment.application.WalletService;
 import com.kinetix.payment.domain.entity.PaymentTransaction;
 import com.kinetix.payment.domain.entity.PaymentTransaction.PaymentMethod;
+import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus;
 import com.kinetix.payment.domain.exception.GatewayRefusedException;
 import com.kinetix.payment.domain.exception.GatewayUnavailableException;
+import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
+import com.kinetix.payment.domain.exception.TopUpNotCancellableException;
+import com.kinetix.payment.domain.exception.TopUpNotFoundException;
 import com.kinetix.payment.domain.gateway.PaymentInstructions;
 import com.kinetix.payment.domain.gateway.VirtualAccountBank;
 import java.math.BigDecimal;
@@ -16,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -31,7 +38,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -74,6 +83,9 @@ class WalletControllerTopUpTest {
             .andExpect(status().isAccepted())
             .andExpect(jsonPath("$.referenceNumber").value("TOPUP-1"))
             .andExpect(jsonPath("$.status").value("PENDING"))
+            .andExpect(jsonPath("$.amount").value(50000))
+            .andExpect(jsonPath("$.adminFee").value(4500))
+            .andExpect(jsonPath("$.totalAmount").value(54500))
             .andExpect(jsonPath("$.instructions.virtualAccountNumber").value("91019021579"));
 
         verifyNoInteractions(walletService);
@@ -128,6 +140,108 @@ class WalletControllerTopUpTest {
         mvc.perform(topUp("k-5")).andExpect(status().isBadGateway());
     }
 
+    @Test
+    void policyEndpointReturnsServerDrivenMethodLimitsAndNoStoreCacheHeader() throws Exception {
+        TopUpLimits limits = new TopUpLimits(
+            new BigDecimal("1000"),
+            new BigDecimal("20000"),
+            new BigDecimal("2000000"),
+            new BigDecimal("2000000"),
+            new BigDecimal("4500"),
+            70,
+            1,
+            120,
+            15
+        );
+        when(topUpService.policyFor(CUSTOMER)).thenReturn(new TopUpPolicySnapshot(limits, 1L, "TOPUP-1"));
+
+        mvc.perform(get(TOP_UP + "/policy"))
+            .andExpect(status().isOk())
+            .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+            .andExpect(jsonPath("$.currency").value("IDR"))
+            .andExpect(jsonPath("$.maximumAmount").value(2000000))
+            .andExpect(jsonPath("$.maximumPendingCount").value(1))
+            .andExpect(jsonPath("$.activePendingCount").value(1))
+            .andExpect(jsonPath("$.activePendingReferenceNumber").value("TOPUP-1"))
+            .andExpect(jsonPath("$.methods.MIDTRANS_VA.minimumAmount").value(20000))
+            .andExpect(jsonPath("$.methods.MIDTRANS_VA.adminFeeType").value("FLAT"))
+            .andExpect(jsonPath("$.methods.MIDTRANS_VA.adminFeeAmount").value(4500))
+            .andExpect(jsonPath("$.methods.MIDTRANS_VA.expiryMinutes").value(120))
+            .andExpect(jsonPath("$.methods.MIDTRANS_QRIS.minimumAmount").value(1000))
+            .andExpect(jsonPath("$.methods.MIDTRANS_QRIS.adminFeeType").value("PERCENTAGE_BPS_CEIL"))
+            .andExpect(jsonPath("$.methods.MIDTRANS_QRIS.adminFeeBps").value(70))
+            .andExpect(jsonPath("$.methods.MIDTRANS_QRIS.expiryMinutes").value(15));
+    }
+
+    @Test
+    void pendingLimitRefusalIncludesActiveReferenceNumber() throws Exception {
+        when(topUpService.requestTopUp(any())).thenThrow(
+            new TopUpLimitExceededException(
+                TopUpLimitExceededException.PENDING_TOP_UP_COUNT,
+                BigDecimal.ONE,
+                "TOPUP-active-1",
+                "you already have a top-up awaiting payment"
+            )
+        );
+
+        mvc.perform(topUp("k-6"))
+            .andExpect(status().isUnprocessableContent())
+            .andExpect(jsonPath("$.code").value("PENDING_TOP_UP_LIMIT_EXCEEDED"))
+            .andExpect(jsonPath("$.limit").value("1"))
+            .andExpect(jsonPath("$.referenceNumber").value("TOPUP-active-1"));
+    }
+
+    @Test
+    void positiveAmountBelowMinimumReachesServiceAndAnswers422() throws Exception {
+        when(topUpService.requestTopUp(any())).thenThrow(
+            new TopUpLimitExceededException(
+                TopUpLimitExceededException.TOP_UP_AMOUNT_BELOW_MINIMUM,
+                new BigDecimal("20000"),
+                "the minimum virtual-account top-up is IDR 20,000"
+            )
+        );
+
+        mvc.perform(
+            post(TOP_UP)
+                .header("Idempotency-Key", "k-min")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"amount\": 500, \"paymentMethod\": \"MIDTRANS_VA\", \"bank\": \"BCA\"}")
+        )
+            .andExpect(status().isUnprocessableContent())
+            .andExpect(jsonPath("$.code").value("TOP_UP_AMOUNT_BELOW_MINIMUM"))
+            .andExpect(jsonPath("$.limit").value("20000"));
+    }
+
+    @Test
+    void cancelEndpointReturnsCancelledTopUpAndMapsNotCancellableTo409() throws Exception {
+        PaymentTransaction cancelled = pending().concludedAs(TransactionStatus.CANCELLED, "mid-1", "{}");
+        when(topUpService.cancelTopUp(CUSTOMER, "TOPUP-1"))
+            .thenReturn(new TopUpOutcome(cancelled, PaymentInstructions.none(), false));
+
+        mvc.perform(post(TOP_UP + "/TOPUP-1/cancel"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.referenceNumber").value("TOPUP-1"))
+            .andExpect(jsonPath("$.status").value("CANCELLED"))
+            .andExpect(jsonPath("$.adminFee").value(4500))
+            .andExpect(jsonPath("$.totalAmount").value(54500));
+
+        when(topUpService.cancelTopUp(CUSTOMER, "TOPUP-2")).thenThrow(
+            new TopUpNotCancellableException("TOPUP-2", TransactionStatus.SUCCESS, "already settled")
+        );
+
+        mvc.perform(post(TOP_UP + "/TOPUP-2/cancel"))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.code").value("TOP_UP_NOT_CANCELLABLE"))
+            .andExpect(jsonPath("$.referenceNumber").value("TOPUP-2"))
+            .andExpect(jsonPath("$.status").value("SUCCESS"));
+
+        when(topUpService.cancelTopUp(CUSTOMER, "TOPUP-404"))
+            .thenThrow(new TopUpNotFoundException("not found"));
+
+        mvc.perform(post(TOP_UP + "/TOPUP-404/cancel"))
+            .andExpect(status().isNotFound());
+    }
+
     private static MockHttpServletRequestBuilder topUp(String idempotencyKey) {
         return post(TOP_UP)
             .header("Idempotency-Key", idempotencyKey)
@@ -142,7 +256,8 @@ class WalletControllerTopUpTest {
             "k-1",
             PaymentMethod.MIDTRANS_VA,
             VirtualAccountBank.BCA,
-            new BigDecimal("50000")
+            new BigDecimal("50000"),
+            new BigDecimal("4500")
         )
             .withGatewayResponse("mid-1", "{}");
     }

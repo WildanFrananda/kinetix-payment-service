@@ -72,12 +72,17 @@ public class SecurityConfig {
     }
 
     @Bean
+    public RateLimitedKeys rateLimitedKeys(@Value("${kinetix.jwt.jwks-uri}") String jwksUri) {
+        return RateLimitedKeys.fetchedFrom(jwksUri);
+    }
+
+    @Bean
     public JwtDecoder jwtDecoder(
-        @Value("${kinetix.jwt.jwks-uri}") String jwksUri,
+        RateLimitedKeys keys,
         @Value("${kinetix.jwt.issuer}") String issuer,
         @Value("${kinetix.jwt.audience}") String audience
     ) {
-        NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSource(RateLimitedKeys.fetchedFrom(jwksUri))
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSource(keys)
             .jwsAlgorithm(SignatureAlgorithm.RS256)
             .build();
 
@@ -94,5 +99,9 @@ public class SecurityConfig {
         decoder.setJwtValidator(validators);
 
         return decoder;
+    }
+
+    JwtDecoder jwtDecoder(String jwksUri, String issuer, String audience) {
+        return jwtDecoder(RateLimitedKeys.fetchedFrom(jwksUri), issuer, audience);
     }
 }

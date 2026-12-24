@@ -9,6 +9,9 @@ server:
 spring:
   application:
     name: kinetix-payment-service
+  mvc:
+    servlet:
+      load-on-startup: 1
   lifecycle:
     timeout-per-shutdown-phase: 15s
   autoconfigure:
@@ -27,6 +30,14 @@ spring:
     driver-class-name: org.postgresql.Driver
     hikari:
       connection-timeout: 3000
+      keepalive-time: 30000
+      data-source-properties:
+        connectTimeout: 3
+        tcpKeepAlive: true
+        # Kept above PostgresLiabilitySnapshot's 120s LOCAL statement_timeout so large snapshots finish
+        # while half-open TCP stalls remain bounded.
+        socketTimeout: 130
+        options: "-c statement_timeout=8000"
   liquibase:
     enabled: false
   jpa:
@@ -67,8 +78,15 @@ kinetix:
     issuer: ${JWT_ISSUER}
     audience: ${JWT_AUDIENCE}
   top-up:
+    minimum-qris-amount: ${TOP_UP_MINIMUM_QRIS_AMOUNT}
+    minimum-va-amount: ${TOP_UP_MINIMUM_VA_AMOUNT}
     maximum-amount: ${TOP_UP_MAXIMUM_AMOUNT}
     maximum-customer-balance: ${CUSTOMER_WALLET_MAXIMUM_BALANCE}
+    va-admin-fee: ${TOP_UP_VA_ADMIN_FEE}
+    qris-admin-fee-bps: ${TOP_UP_QRIS_ADMIN_FEE_BPS}
+    maximum-pending-count: ${TOP_UP_MAXIMUM_PENDING_COUNT}
+    va-expiry-minutes: ${TOP_UP_VA_EXPIRY_MINUTES}
+    qris-expiry-minutes: ${TOP_UP_QRIS_EXPIRY_MINUTES}
   grpc:
     # Which services may call this server. mTLS proves a peer holds a certificate from our CA,
     # which every service does; this is what makes the surface narrow. `caller@package.Service`

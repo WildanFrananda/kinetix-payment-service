@@ -10,6 +10,7 @@ import com.kinetix.payment.domain.entity.CustomerWallet;
 import com.kinetix.payment.domain.entity.EscrowHold;
 import com.kinetix.payment.domain.entity.EscrowOperation;
 import com.kinetix.payment.domain.entity.PaymentTransaction;
+import com.kinetix.payment.domain.gateway.GatewayCancel;
 import com.kinetix.payment.domain.gateway.GatewayCharge;
 import com.kinetix.payment.domain.gateway.GatewayChargeRequest;
 import com.kinetix.payment.domain.gateway.GatewayNotification;
@@ -98,9 +99,14 @@ class ReviewProbeIntegrationTest {
             @Override
             public GatewayStatus statusOf(String referenceNumber) {
                 BigDecimal amount = paymentTransactionRepository.findByReferenceNumber(referenceNumber)
-                    .map(PaymentTransaction::amount)
+                    .map(PaymentTransaction::totalChargedAmount)
                     .orElseThrow();
                 return new GatewayStatus(GatewaySettlement.SETTLED, amount, "probe-" + referenceNumber, null, null);
+            }
+
+            @Override
+            public GatewayCancel cancel(String referenceNumber) {
+                throw new UnsupportedOperationException("the probes settle top-ups; they never cancel");
             }
 
             @Override
@@ -120,7 +126,17 @@ class ReviewProbeIntegrationTest {
             paidInFull,
             transactionRunner,
             advisoryLock,
-            new TopUpLimits(LEDGER_CEILING, LEDGER_CEILING),
+            new TopUpLimits(
+                new BigDecimal("1000"),
+                new BigDecimal("20000"),
+                LEDGER_CEILING,
+                LEDGER_CEILING,
+                BigDecimal.ZERO,
+                0,
+                1000,
+                120,
+                15
+            ),
             setAside -> {}
         );
     }

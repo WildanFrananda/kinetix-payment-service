@@ -47,8 +47,15 @@ jobs:
       JWT_ISSUER: https://identity.ci.invalid
       JWT_AUDIENCE: kinetix
       GRPC_ALLOWED_CALLERS: order
+      TOP_UP_MINIMUM_QRIS_AMOUNT: "1000"
+      TOP_UP_MINIMUM_VA_AMOUNT: "20000"
       TOP_UP_MAXIMUM_AMOUNT: "2000000"
       CUSTOMER_WALLET_MAXIMUM_BALANCE: "2000000"
+      TOP_UP_VA_ADMIN_FEE: "4500"
+      TOP_UP_QRIS_ADMIN_FEE_BPS: "70"
+      TOP_UP_MAXIMUM_PENDING_COUNT: "1"
+      TOP_UP_VA_EXPIRY_MINUTES: "120"
+      TOP_UP_QRIS_EXPIRY_MINUTES: "15"
 
     steps:
       - uses: actions/checkout@v7

@@ -705,3 +705,30 @@ databaseChangeLog:
             name: last_checked_at
             type: TIMESTAMP(6) WITH TIME ZONE
         tableName: payment_transactions
+- changeSet:
+    id: 1798031400000-1
+    author: super
+    comment: >-
+      Additive top-up admin fee charged on top of the net wallet credit amount. Zero on every existing row,
+      which is true: no top-up admin fee existed before this column.
+    changes:
+    - addColumn:
+        columns:
+        - column:
+            constraints:
+              nullable: false
+            defaultValueNumeric: 0
+            name: admin_fee
+            type: numeric(12, 2)
+        tableName: payment_transactions
+- changeSet:
+    id: 1798031400000-2
+    author: super
+    comment: >-
+      The default only backfilled rows created before admin_fee existed; the entity sets admin_fee on every
+      transaction it writes.
+    changes:
+    - dropDefaultValue:
+        columnDataType: numeric(12, 2)
+        columnName: admin_fee
+        tableName: payment_transactions

@@ -17,6 +17,10 @@ public interface PaymentTransactionRepositoryPort {
 
     BigDecimal pendingTopUpTotal(String principalId);
 
+    long pendingTopUpCount(String principalId);
+
+    Optional<String> findActivePendingTopUpReference(String principalId);
+
     void markChecked(String referenceNumber, Instant checkedAt);
 
     PaymentTransaction save(PaymentTransaction transaction);

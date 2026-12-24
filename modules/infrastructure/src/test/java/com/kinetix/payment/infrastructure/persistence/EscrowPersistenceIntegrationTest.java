@@ -331,6 +331,7 @@ class EscrowPersistenceIntegrationTest {
             PaymentTransaction.TransactionType.CHECKOUT_PAYMENT,
             PaymentTransaction.PaymentMethod.INTERNAL_WALLET,
             TOTAL,
+            BigDecimal.ZERO,
             PaymentTransaction.TransactionStatus.SUCCESS,
             null,
             Instant.now(),

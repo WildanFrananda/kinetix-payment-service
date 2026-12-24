@@ -2,6 +2,7 @@ package com.kinetix.payment.api.security;
 
 import com.nimbusds.jose.KeySourceException;
 import com.nimbusds.jose.jwk.JWK;
+import com.nimbusds.jose.jwk.JWKMatcher;
 import com.nimbusds.jose.jwk.JWKSelector;
 import com.nimbusds.jose.jwk.source.JWKSetUnavailableException;
 import com.nimbusds.jose.jwk.source.JWKSource;
@@ -46,6 +47,11 @@ public final class RateLimitedKeys implements JWKSource<SecurityContext> {
                 .build(),
             fetched
         );
+    }
+
+    public int prefetch() throws KeySourceException {
+        List<JWK> loaded = get(new JWKSelector(new JWKMatcher.Builder().build()), null);
+        return loaded == null ? 0 : loaded.size();
     }
 
     @Override

@@ -41,6 +41,27 @@ public interface PaymentTransactionJpaRepository extends JpaRepository<PaymentTr
     )
     BigDecimal sumOfPendingTopUps(@Param("principalId") String principalId);
 
+    @Query(
+        """
+            SELECT COUNT(t) FROM PaymentTransactionJpaEntity t
+            WHERE t.principalId = :principalId
+              AND t.status = com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus.PENDING
+              AND t.type = com.kinetix.payment.domain.entity.PaymentTransaction.TransactionType.TOPUP
+            """
+    )
+    long countOfPendingTopUps(@Param("principalId") String principalId);
+
+    @Query(
+        """
+            SELECT t.referenceNumber FROM PaymentTransactionJpaEntity t
+            WHERE t.principalId = :principalId
+              AND t.status = com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus.PENDING
+              AND t.type = com.kinetix.payment.domain.entity.PaymentTransaction.TransactionType.TOPUP
+            ORDER BY t.createdAt DESC
+            """
+    )
+    List<String> findActivePendingTopUpReferences(@Param("principalId") String principalId, Limit limit);
+
     @Modifying
     @Query(
         value = """
