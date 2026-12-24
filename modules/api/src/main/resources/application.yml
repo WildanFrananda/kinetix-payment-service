@@ -116,6 +116,10 @@ spring.grpc:
     # No default. compose declares GRPC_PORT for this service, and a fallback here would let the
     # topology and the process bind different ports with nothing reporting it.
     port: ${GRPC_PORT}
+    # Spring Boot 4.2 flipped gRPC server reflection to disabled by default. Deployment trace and
+    # surface gates probe grpc.reflection.v1.ServerReflection over mTLS as an allow-listed peer.
+    reflection:
+      enabled: true
     # Server.shutdown() first: new calls are refused with UNAVAILABLE while calls already started
     # run to completion. Anything still running after this is ended by shutdownNow(), which fails
     # it with UNAVAILABLE rather than leaving the caller waiting on a socket that is about to go.
