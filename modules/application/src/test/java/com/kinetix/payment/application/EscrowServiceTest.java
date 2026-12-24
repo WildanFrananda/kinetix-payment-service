@@ -754,6 +754,7 @@ class EscrowServiceTest {
                         PaymentTransaction.TransactionType.SHIPPING_FEE,
                         PaymentTransaction.PaymentMethod.INTERNAL_WALLET,
                         SHIPPING,
+                        BigDecimal.ZERO,
                         PaymentTransaction.TransactionStatus.SUCCESS,
                         null,
                         Instant.now(),

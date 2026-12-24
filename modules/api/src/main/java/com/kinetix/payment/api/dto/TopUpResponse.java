@@ -8,6 +8,8 @@ public record TopUpResponse(
     String referenceNumber,
     String status,
     BigDecimal amount,
+    BigDecimal adminFee,
+    BigDecimal totalAmount,
     String paymentMethod,
     PaymentInstructionsResponse instructions
 ) {
@@ -17,6 +19,8 @@ public record TopUpResponse(
             transaction.referenceNumber(),
             transaction.status().name(),
             transaction.amount(),
+            transaction.adminFee(),
+            transaction.totalChargedAmount(),
             transaction.method().name(),
             PaymentInstructionsResponse.from(outcome.instructions())
         );

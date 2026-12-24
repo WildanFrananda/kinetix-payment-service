@@ -3,6 +3,8 @@ package com.kinetix.payment.infrastructure.gateway;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import com.kinetix.payment.domain.entity.PaymentTransaction.PaymentMethod;
+import com.kinetix.payment.domain.gateway.GatewayCancel;
+import com.kinetix.payment.domain.gateway.GatewayCancelOutcome;
 import com.kinetix.payment.domain.gateway.GatewayCharge;
 import com.kinetix.payment.domain.gateway.GatewayChargeOutcome;
 import com.kinetix.payment.domain.gateway.GatewayChargeRequest;
@@ -95,7 +97,7 @@ class MidtransPaymentGatewayAdapterTest {
         );
 
         GatewayCharge charge = adapter.charge(
-            new GatewayChargeRequest("TOPUP-1", 50000L, PaymentMethod.MIDTRANS_VA, VirtualAccountBank.BCA)
+            new GatewayChargeRequest("TOPUP-1", 50000L, PaymentMethod.MIDTRANS_VA, VirtualAccountBank.BCA, 120)
         );
 
         assertEquals(GatewayChargeOutcome.ACCEPTED, charge.outcome());
@@ -114,6 +116,8 @@ class MidtransPaymentGatewayAdapterTest {
         assertEquals("TOPUP-1", sent.path("transaction_details").path("order_id").asString());
         assertTrue(sent.path("transaction_details").path("gross_amount").isIntegralNumber());
         assertEquals(50000L, sent.path("transaction_details").path("gross_amount").asLong());
+        assertEquals(120, sent.path("custom_expiry").path("expiry_duration").asInt());
+        assertEquals("minute", sent.path("custom_expiry").path("unit").asString());
         assertFalse(sent.has("customer_details"), "no customer detail is invented for the gateway");
     }
 
@@ -128,7 +132,7 @@ class MidtransPaymentGatewayAdapterTest {
         );
 
         GatewayCharge charge = adapter.charge(
-            new GatewayChargeRequest("TOPUP-2", 25000L, PaymentMethod.MIDTRANS_VA, VirtualAccountBank.PERMATA)
+            new GatewayChargeRequest("TOPUP-2", 25000L, PaymentMethod.MIDTRANS_VA, VirtualAccountBank.PERMATA, 120)
         );
 
         assertEquals("8562000087926752", charge.instructions().virtualAccountNumber());
@@ -147,7 +151,7 @@ class MidtransPaymentGatewayAdapterTest {
         );
 
         GatewayCharge charge = adapter.charge(
-            new GatewayChargeRequest("TOPUP-3", 75000L, PaymentMethod.MIDTRANS_QRIS, null)
+            new GatewayChargeRequest("TOPUP-3", 75000L, PaymentMethod.MIDTRANS_QRIS, null, 15)
         );
 
         assertEquals(GatewayChargeOutcome.ACCEPTED, charge.outcome());
@@ -155,6 +159,8 @@ class MidtransPaymentGatewayAdapterTest {
         JsonNode sent = json.readTree(lastBody.get());
         assertEquals("qris", sent.path("payment_type").asString());
         assertEquals("gopay", sent.path("qris").path("acquirer").asString());
+        assertEquals(15, sent.path("custom_expiry").path("expiry_duration").asInt());
+        assertEquals("minute", sent.path("custom_expiry").path("unit").asString());
     }
 
     @Test
@@ -256,7 +262,7 @@ class MidtransPaymentGatewayAdapterTest {
         assertEquals(GatewaySettlement.FAILED, MidtransPaymentGatewayAdapter.settlementOf("capture", "deny"));
         assertEquals(GatewaySettlement.PENDING, MidtransPaymentGatewayAdapter.settlementOf("PENDING", null));
         assertEquals(GatewaySettlement.FAILED, MidtransPaymentGatewayAdapter.settlementOf("deny", null));
-        assertEquals(GatewaySettlement.FAILED, MidtransPaymentGatewayAdapter.settlementOf("cancel", null));
+        assertEquals(GatewaySettlement.CANCELLED, MidtransPaymentGatewayAdapter.settlementOf("cancel", null));
         assertEquals(GatewaySettlement.FAILED, MidtransPaymentGatewayAdapter.settlementOf("failure", null));
         assertEquals(GatewaySettlement.EXPIRED, MidtransPaymentGatewayAdapter.settlementOf("expire", null));
         assertEquals(GatewaySettlement.UNKNOWN, MidtransPaymentGatewayAdapter.settlementOf("refund", null));
@@ -278,6 +284,45 @@ class MidtransPaymentGatewayAdapterTest {
         assertFalse(adapter.isAuthentic(null));
     }
 
+    @Test
+    void aCancelPostsToV2CancelAndReturnsCancelledWhenMidtransConfirms() {
+        answer(
+            200,
+            """
+                {"status_code":"200","transaction_id":"be03df7d","order_id":"TOPUP-1",
+                 "transaction_status":"cancel","status_message":"Success, transaction is canceled"}
+                """
+        );
+
+        GatewayCancel cancel = adapter.cancel("TOPUP-1");
+
+        assertEquals(GatewayCancelOutcome.CANCELLED, cancel.outcome());
+        assertEquals("be03df7d", cancel.externalTransactionId());
+        assertEquals("POST", lastMethod.get());
+        assertEquals("/v2/TOPUP-1/cancel", lastPath.get());
+    }
+
+    @Test
+    void aCancelRefusedWith412ReportsCannotCancel() {
+        answer(
+            412,
+            """
+                {"status_code":"412","status_message":"Merchant cannot modify status of the transaction"}
+                """
+        );
+
+        assertEquals(GatewayCancelOutcome.CANNOT_CANCEL, adapter.cancel("TOPUP-1").outcome());
+    }
+
+    @Test
+    void aCancelForUnknownOrderReportsNotFoundAndServerErrorReportsUnknown() {
+        answer(404, "{\"status_code\":\"404\",\"status_message\":\"Transaction doesn't exist.\"}");
+        assertEquals(GatewayCancelOutcome.NOT_FOUND, adapter.cancel("TOPUP-1").outcome());
+
+        answer(503, "{\"status_code\":\"503\"}");
+        assertEquals(GatewayCancelOutcome.UNKNOWN, adapter.cancel("TOPUP-1").outcome());
+    }
+
     private MidtransPaymentGatewayAdapter adapterWithRequestTimeout(long requestTimeoutMillis) {
         return new MidtransPaymentGatewayAdapter(
             SERVER_KEY,
@@ -294,6 +339,6 @@ class MidtransPaymentGatewayAdapterTest {
     }
 
     private static GatewayChargeRequest vaRequest() {
-        return new GatewayChargeRequest("TOPUP-9", 50000L, PaymentMethod.MIDTRANS_VA, VirtualAccountBank.BNI);
+        return new GatewayChargeRequest("TOPUP-9", 50000L, PaymentMethod.MIDTRANS_VA, VirtualAccountBank.BNI, 120);
     }
 }

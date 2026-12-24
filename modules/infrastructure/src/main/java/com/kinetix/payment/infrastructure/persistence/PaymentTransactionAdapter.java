@@ -50,6 +50,16 @@ public class PaymentTransactionAdapter implements PaymentTransactionRepositoryPo
     }
 
     @Override
+    public long pendingTopUpCount(String principalId) {
+        return jpaRepository.countOfPendingTopUps(principalId);
+    }
+
+    @Override
+    public Optional<String> findActivePendingTopUpReference(String principalId) {
+        return jpaRepository.findActivePendingTopUpReferences(principalId, Limit.of(1)).stream().findFirst();
+    }
+
+    @Override
     public void markChecked(String referenceNumber, Instant checkedAt) {
         jpaRepository.markChecked(referenceNumber, checkedAt);
     }
@@ -64,6 +74,7 @@ public class PaymentTransactionAdapter implements PaymentTransactionRepositoryPo
             tx.type(),
             tx.method(),
             tx.amount(),
+            tx.adminFee(),
             tx.status(),
             tx.gatewayResponse(),
             tx.createdAt(),
@@ -87,6 +98,7 @@ public class PaymentTransactionAdapter implements PaymentTransactionRepositoryPo
             entity.getType(),
             entity.getMethod(),
             entity.getAmount(),
+            entity.getAdminFee(),
             entity.getStatus(),
             entity.getGatewayResponse(),
             entity.getCreatedAt(),

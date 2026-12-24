@@ -40,6 +40,9 @@ public class PaymentTransactionJpaEntity {
     @Column(name = "amount", nullable = false, precision = 12, scale = 2)
     private BigDecimal amount;
 
+    @Column(name = "admin_fee", nullable = false, precision = 12, scale = 2)
+    private BigDecimal adminFee;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 32)
     private PaymentTransaction.TransactionStatus status;
@@ -74,6 +77,7 @@ public class PaymentTransactionJpaEntity {
         PaymentTransaction.TransactionType type,
         PaymentTransaction.PaymentMethod method,
         BigDecimal amount,
+        BigDecimal adminFee,
         PaymentTransaction.TransactionStatus status,
         String gatewayResponse,
         Instant createdAt,
@@ -88,6 +92,7 @@ public class PaymentTransactionJpaEntity {
         this.type = type;
         this.method = method;
         this.amount = amount;
+        this.adminFee = adminFee;
         this.status = status;
         this.gatewayResponse = gatewayResponse;
         this.createdAt = createdAt;
@@ -103,6 +108,7 @@ public class PaymentTransactionJpaEntity {
     public PaymentTransaction.TransactionType getType() { return type; }
     public PaymentTransaction.PaymentMethod getMethod() { return method; }
     public BigDecimal getAmount() { return amount; }
+    public BigDecimal getAdminFee() { return adminFee; }
     public PaymentTransaction.TransactionStatus getStatus() { return status; }
     public String getGatewayResponse() { return gatewayResponse; }
     public Instant getCreatedAt() { return createdAt; }

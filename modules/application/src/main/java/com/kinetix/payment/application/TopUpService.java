@@ -12,7 +12,9 @@ import com.kinetix.payment.domain.exception.GatewayUnavailableException;
 import com.kinetix.payment.domain.exception.IdempotencyConflictException;
 import com.kinetix.payment.domain.exception.InvalidArgumentException;
 import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
+import com.kinetix.payment.domain.exception.TopUpNotCancellableException;
 import com.kinetix.payment.domain.exception.TopUpNotFoundException;
+import com.kinetix.payment.domain.gateway.GatewayCancel;
 import com.kinetix.payment.domain.gateway.GatewayCharge;
 import com.kinetix.payment.domain.gateway.GatewayChargeRequest;
 import com.kinetix.payment.domain.gateway.GatewaySettlement;
@@ -39,8 +41,6 @@ import org.slf4j.LoggerFactory;
 
 public class TopUpService {
     private static final Logger LOG = LoggerFactory.getLogger(TopUpService.class);
-
-    static final BigDecimal MINIMUM_AMOUNT = new BigDecimal("1000");
 
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[A-Za-z0-9._:-]{1,128}");
 
@@ -72,8 +72,20 @@ public class TopUpService {
         this.alarm = alarm;
     }
 
+    public TopUpPolicySnapshot policyFor(String customerPrincipalId) {
+        if (customerPrincipalId == null || customerPrincipalId.isBlank()) {
+            throw new InvalidArgumentException("a customer principal id is required");
+        }
+
+        long activePendingCount = transactions.pendingTopUpCount(customerPrincipalId);
+        String activePendingReference = activePendingCount > 0
+            ? transactions.findActivePendingTopUpReference(customerPrincipalId).orElse(null)
+            : null;
+        return new TopUpPolicySnapshot(limits, activePendingCount, activePendingReference);
+    }
+
     public TopUpOutcome requestTopUp(TopUpCommand command) {
-        long grossAmount = validated(command);
+        validateShape(command);
 
         Optional<PaymentTransaction> seen = transactions.findByPrincipalIdAndIdempotencyKey(
             command.customerPrincipalId(),
@@ -83,17 +95,21 @@ public class TopUpService {
             return replay(seen.get(), command);
         }
 
+        validateAmountBounds(command);
+
+        BigDecimal adminFee = limits.adminFeeFor(command.method(), command.amount());
         PaymentTransaction pending = PaymentTransaction.pendingTopUp(
             REFERENCE_PREFIX + UUID.randomUUID(),
             command.customerPrincipalId(),
             command.idempotencyKey(),
             command.method(),
             command.bank(),
-            command.amount()
+            command.amount(),
+            adminFee
         );
         PaymentTransaction recorded;
         try {
-            recorded = recordIfTheWalletHasRoom(pending);
+            recorded = recordIfAllowed(pending);
         } catch (DuplicateIdempotencyKeyException raced) {
             return replay(
                 transactions.findByPrincipalIdAndIdempotencyKey(
@@ -108,27 +124,59 @@ public class TopUpService {
             return replay(recorded, command);
         }
 
+        long grossAmount = recorded.totalChargedAmount().stripTrailingZeros().longValueExact();
         GatewayCharge charge = gateway.charge(
             new GatewayChargeRequest(
                 recorded.referenceNumber(),
                 grossAmount,
                 command.method(),
-                command.bank()
+                command.bank(),
+                limits.expiryMinutesFor(command.method())
             )
         );
         return conclude(recorded, charge);
     }
 
     public TopUpOutcome findTopUp(String customerPrincipalId, String referenceNumber) {
-        PaymentTransaction found = transactions.findByReferenceNumber(referenceNumber)
-            .filter(transaction -> transaction.type() == TransactionType.TOPUP)
-            .filter(transaction -> transaction.principalId().equals(customerPrincipalId))
-            .orElseThrow(
-                () -> new TopUpNotFoundException(
-                    "no top-up " + referenceNumber + " belongs to this account"
-                )
-            );
+        PaymentTransaction found = findOwnedTopUp(customerPrincipalId, referenceNumber);
         return new TopUpOutcome(found, instructionsFor(found), true);
+    }
+
+    public TopUpOutcome cancelTopUp(String customerPrincipalId, String referenceNumber) {
+        if (customerPrincipalId == null || customerPrincipalId.isBlank()) {
+            throw new InvalidArgumentException("a customer principal id is required");
+        }
+
+        if (referenceNumber == null || referenceNumber.isBlank()) {
+            throw new InvalidArgumentException("a top-up reference number is required");
+        }
+
+        PaymentTransaction known = findOwnedTopUp(customerPrincipalId, referenceNumber);
+        if (known.status() == TransactionStatus.CANCELLED) {
+            return new TopUpOutcome(known, PaymentInstructions.none(), false);
+        }
+
+        if (known.status() != TransactionStatus.PENDING) {
+            throw notCancellable(known);
+        }
+
+        GatewayCancel cancel = gateway.cancel(referenceNumber);
+        return switch (cancel.outcome()) {
+            case CANCELLED -> concludeCancelled(customerPrincipalId, referenceNumber, cancel);
+            case CANNOT_CANCEL -> reconcileUncancellable(referenceNumber);
+            case NOT_FOUND, UNKNOWN -> {
+                LOG.warn(
+                    "top-up {} could not be cancelled with the payment gateway and stays pending: {}",
+                    referenceNumber,
+                    cancel.detail()
+                );
+                throw new GatewayUnavailableException(
+                    referenceNumber,
+                    "the payment gateway could not confirm cancellation of " + referenceNumber
+                        + ", so it stays pending"
+                );
+            }
+        };
     }
 
     public int reconcilePendingTopUps(Duration olderThan, int batchSize, Duration notFoundGrace) {
@@ -231,10 +279,86 @@ public class TopUpService {
                     ),
                     false
                 );
+                case CANCELLED -> new SettlementOutcome(
+                    transactions.save(
+                        current.concludedAs(
+                            TransactionStatus.CANCELLED,
+                            truth.externalTransactionId(),
+                            truth.gatewayResponse()
+                        )
+                    ),
+                    false
+                );
                 case NOT_FOUND -> unknownToTheGateway(current, truth, giveUpOnChargesCreatedBefore);
                 case UNKNOWN -> throw new IllegalStateException("an unknown settlement was handled above");
             };
         });
+    }
+
+    private TopUpOutcome concludeCancelled(
+        String customerPrincipalId,
+        String referenceNumber,
+        GatewayCancel cancel
+    ) {
+        return transactionRunner.inNewTransaction(() -> {
+            advisoryLock.lockWalletOwner(customerPrincipalId);
+            PaymentTransaction current = lockedTopUp(referenceNumber);
+            if (current.status() == TransactionStatus.CANCELLED) {
+                return new TopUpOutcome(current, PaymentInstructions.none(), false);
+            }
+
+            if (current.status() != TransactionStatus.PENDING) {
+                throw notCancellable(current);
+            }
+
+            PaymentTransaction cancelled = transactions.save(
+                current.concludedAs(
+                    TransactionStatus.CANCELLED,
+                    cancel.externalTransactionId(),
+                    cancel.gatewayResponse()
+                )
+            );
+            LOG.info("top-up {} cancelled at the payment gateway", cancelled.referenceNumber());
+            return new TopUpOutcome(cancelled, PaymentInstructions.none(), false);
+        });
+    }
+
+    private TopUpOutcome reconcileUncancellable(String referenceNumber) {
+        SettlementOutcome reconciled = settle(referenceNumber);
+        PaymentTransaction current = reconciled.transaction();
+        if (current.status() == TransactionStatus.CANCELLED) {
+            return new TopUpOutcome(current, PaymentInstructions.none(), false);
+        }
+
+        if (current.status() == TransactionStatus.PENDING) {
+            throw new GatewayUnavailableException(
+                referenceNumber,
+                "the payment gateway refused to cancel " + referenceNumber
+                    + " while reporting it still pending; try again"
+            );
+        }
+
+        throw notCancellable(current);
+    }
+
+    private PaymentTransaction findOwnedTopUp(String customerPrincipalId, String referenceNumber) {
+        return transactions.findByReferenceNumber(referenceNumber)
+            .filter(transaction -> transaction.type() == TransactionType.TOPUP)
+            .filter(transaction -> transaction.principalId().equals(customerPrincipalId))
+            .orElseThrow(
+                () -> new TopUpNotFoundException(
+                    "no top-up " + referenceNumber + " belongs to this account"
+                )
+            );
+    }
+
+    private static TopUpNotCancellableException notCancellable(PaymentTransaction transaction) {
+        return new TopUpNotCancellableException(
+            transaction.referenceNumber(),
+            transaction.status(),
+            "top-up " + transaction.referenceNumber() + " is already " + transaction.status()
+                + " and cannot be cancelled"
+        );
     }
 
     private SettlementOutcome unknownToTheGateway(
@@ -274,12 +398,13 @@ public class TopUpService {
     }
 
     private SettlementOutcome credit(PaymentTransaction pending, GatewayStatus truth) {
-        if (truth.grossAmount() == null || truth.grossAmount().compareTo(pending.amount()) != 0) {
+        BigDecimal expectedCharged = pending.totalChargedAmount();
+        if (truth.grossAmount() == null || truth.grossAmount().compareTo(expectedCharged) != 0) {
             return setAside(
                 pending,
                 AttentionReason.AMOUNT_MISMATCH,
                 truth,
-                "it was charged at " + pending.amount() + " but the payment gateway settled " + truth.grossAmount()
+                "it was charged at " + expectedCharged + " but the payment gateway settled " + truth.grossAmount()
             );
         }
 
@@ -294,7 +419,13 @@ public class TopUpService {
                 truth.gatewayResponse()
             )
         );
-        LOG.info("top-up {} settled; credited {}", settled.referenceNumber(), settled.amount());
+        LOG.info(
+            "top-up {} settled; credited {} (admin fee {}, charged {})",
+            settled.referenceNumber(),
+            settled.amount(),
+            settled.adminFee(),
+            settled.totalChargedAmount()
+        );
         return new SettlementOutcome(settled, true);
     }
 
@@ -318,7 +449,7 @@ public class TopUpService {
         return new SettlementOutcome(setAside, false);
     }
 
-    private PaymentTransaction recordIfTheWalletHasRoom(PaymentTransaction pending) {
+    private PaymentTransaction recordIfAllowed(PaymentTransaction pending) {
         return transactionRunner.inNewTransaction(() -> {
             advisoryLock.lockWalletOwner(pending.principalId());
             Optional<PaymentTransaction> earlier = transactions.findByPrincipalIdAndIdempotencyKey(
@@ -329,9 +460,32 @@ public class TopUpService {
                 return earlier.get();
             }
 
+            requirePendingSlot(pending.principalId());
             requireRoomInTheWallet(pending);
             return transactions.save(pending);
         });
+    }
+
+    private void requirePendingSlot(String principalId) {
+        long activePending = transactions.pendingTopUpCount(principalId);
+        if (activePending >= limits.maximumPendingCount()) {
+            String activeRef = transactions.findActivePendingTopUpReference(principalId).orElse(null);
+            throw new TopUpLimitExceededException(
+                TopUpLimitExceededException.PENDING_TOP_UP_COUNT,
+                BigDecimal.valueOf(limits.maximumPendingCount()),
+                activeRef,
+                pendingRefusal(activePending)
+            );
+        }
+    }
+
+    private String pendingRefusal(long activePending) {
+        if (limits.maximumPendingCount() == 1) {
+            return "you already have a top-up awaiting payment; pay or cancel it before starting another";
+        }
+
+        return "you already have " + activePending + " top-ups awaiting payment, at the limit of "
+            + limits.maximumPendingCount() + "; pay or cancel one before starting another";
     }
 
     private TopUpOutcome conclude(PaymentTransaction pending, GatewayCharge charge) {
@@ -455,11 +609,11 @@ public class TopUpService {
         }
 
         return "with IDR " + rupiah(awaitingPayment) + " in top-ups still awaiting payment, this top-up would bring "
-            + "the wallet to IDR " + rupiah(balanceAfter) + ", " + limit + "; a top-up that expires or fails stops "
-            + "counting";
+            + "the wallet to IDR " + rupiah(balanceAfter) + ", " + limit + "; a top-up that is cancelled, expires, "
+            + "or fails stops counting";
     }
 
-    private long validated(TopUpCommand command) {
+    private void validateShape(TopUpCommand command) {
         if (command.customerPrincipalId() == null || command.customerPrincipalId().isBlank()) {
             throw new InvalidArgumentException("a customer principal id is required");
         }
@@ -470,16 +624,8 @@ public class TopUpService {
             );
         }
 
-        if (command.amount() == null || command.amount().compareTo(MINIMUM_AMOUNT) < 0) {
-            throw new InvalidArgumentException("the minimum top-up is IDR 1,000");
-        }
-
-        if (command.amount().compareTo(limits.maximumTopUp()) > 0) {
-            throw new TopUpLimitExceededException(
-                TopUpLimitExceededException.TOP_UP_AMOUNT,
-                limits.maximumTopUp(),
-                "a single top-up is at most IDR " + rupiah(limits.maximumTopUp())
-            );
+        if (command.amount() == null || command.amount().signum() <= 0) {
+            throw new InvalidArgumentException("top-up amount must be positive");
         }
 
         BigDecimal whole = command.amount().stripTrailingZeros();
@@ -501,8 +647,29 @@ public class TopUpService {
         } else {
             throw new InvalidArgumentException("a top-up is paid by virtual account or QRIS");
         }
+    }
 
-        return whole.longValueExact();
+    private void validateAmountBounds(TopUpCommand command) {
+        BigDecimal minimum = limits.minimumFor(command.method());
+        if (command.amount().compareTo(minimum) < 0) {
+            throw new TopUpLimitExceededException(
+                TopUpLimitExceededException.TOP_UP_AMOUNT_BELOW_MINIMUM,
+                minimum,
+                "the minimum " + methodLabel(command.method()) + " top-up is IDR " + rupiah(minimum)
+            );
+        }
+
+        if (command.amount().compareTo(limits.maximumTopUp()) > 0) {
+            throw new TopUpLimitExceededException(
+                TopUpLimitExceededException.TOP_UP_AMOUNT,
+                limits.maximumTopUp(),
+                "a single top-up is at most IDR " + rupiah(limits.maximumTopUp())
+            );
+        }
+    }
+
+    private static String methodLabel(PaymentMethod method) {
+        return method == PaymentMethod.MIDTRANS_VA ? "virtual-account" : "QRIS";
     }
 
     private static String rupiah(BigDecimal amount) {

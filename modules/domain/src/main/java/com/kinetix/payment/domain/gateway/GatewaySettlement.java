@@ -5,6 +5,7 @@ public enum GatewaySettlement {
     PENDING,
     FAILED,
     EXPIRED,
+    CANCELLED,
     NOT_FOUND,
     UNKNOWN
 }

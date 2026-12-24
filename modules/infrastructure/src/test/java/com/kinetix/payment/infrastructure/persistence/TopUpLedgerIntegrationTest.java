@@ -69,6 +69,8 @@ import org.springframework.test.context.TestPropertySource;
 class TopUpLedgerIntegrationTest {
     private static final BigDecimal AMOUNT = new BigDecimal("150000.00");
 
+    private static final BigDecimal VA_FEE = new BigDecimal("4500.00");
+
     private static final BigDecimal LIMIT = new BigDecimal("2000000");
 
     @Autowired private TransactionRunnerPort transactionRunner;
@@ -95,7 +97,7 @@ class TopUpLedgerIntegrationTest {
                         service.get().settle(request.referenceNumber());
                         return accepted(request);
                     },
-                    reference -> settled(reference, AMOUNT)
+                    reference -> settled(reference, AMOUNT.add(VA_FEE))
                 )
             )
         );
@@ -217,7 +219,7 @@ class TopUpLedgerIntegrationTest {
         EscrowService escrow = escrow();
         escrow.createEscrowHold(heldWithoutADriver(order, customer, checkout));
         TopUpService service = topUps(
-            new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> settled(reference, topUp))
+            new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> settled(reference, topUp.add(VA_FEE)))
         );
         String reference = service.requestTopUp(vaTopUp(customer, topUp)).transaction().referenceNumber();
         escrow.refundEscrow(order, "cancelled by the buyer", "refund:" + order);
@@ -228,7 +230,7 @@ class TopUpLedgerIntegrationTest {
         PaymentTransaction stored = paymentTransactionRepository.findByReferenceNumber(reference).orElseThrow();
         TopUpLimitExceededException next = assertThrows(
             TopUpLimitExceededException.class,
-            () -> service.requestTopUp(vaTopUp(customer, new BigDecimal("1000")))
+            () -> service.requestTopUp(vaTopUp(customer, new BigDecimal("20000")))
         );
         assertAll(
             () -> assertEquals(0, LIMIT.compareTo(refunded), "the refund did not fill the wallet to the limit"),
@@ -246,7 +248,8 @@ class TopUpLedgerIntegrationTest {
         String customer = principal();
         BigDecimal each = new BigDecimal("1200000");
         List<GatewayChargeRequest> charged = new CopyOnWriteArrayList<>();
-        TopUpService service = topUps(
+        TopUpService service = topUpsWithPendingLimit(
+            5,
             new RendezvousCustomerWallets(customerWalletRepository, 2, Duration.ofSeconds(2)),
             new ScriptedGateway(
                 request -> {
@@ -310,7 +313,9 @@ class TopUpLedgerIntegrationTest {
     @Test
     void aTopUpAwaitingPaymentHoldsItsRoomUntilTheGatewayExpiresIt() {
         String customer = principal();
-        TopUpService service = topUps(
+        TopUpService service = topUpsWithPendingLimit(
+            5,
+            customerWalletRepository,
             new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> concluded(GatewaySettlement.EXPIRED))
         );
         String first = service.requestTopUp(vaTopUp(customer, new BigDecimal("1500000")))
@@ -337,19 +342,48 @@ class TopUpLedgerIntegrationTest {
     @Test
     void aTopUpAwaitingPaymentHoldsItsRoomUntilTheGatewaySaysItFailed() {
         String customer = principal();
-        TopUpService service = topUps(
+        TopUpService service = topUpsWithPendingLimit(
+            5,
+            customerWalletRepository,
             new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> concluded(GatewaySettlement.FAILED))
         );
         String first = service.requestTopUp(vaTopUp(customer, LIMIT)).transaction().referenceNumber();
 
         assertThrows(
             TopUpLimitExceededException.class,
-            () -> service.requestTopUp(vaTopUp(customer, new BigDecimal("1000")))
+            () -> service.requestTopUp(vaTopUp(customer, new BigDecimal("20000")))
         );
         service.settle(first);
         TopUpOutcome afterFailure = service.requestTopUp(vaTopUp(customer, LIMIT));
 
         assertEquals(TransactionStatus.PENDING, afterFailure.transaction().status());
+    }
+
+    @Test
+    void cancellingAnActivePendingTopUpImmediatelyFreesTheSlotAndPersistsAdminFee() {
+        String customer = principal();
+        TopUpService service = topUps(
+            new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> settled(reference, AMOUNT.add(VA_FEE)))
+        );
+        TopUpOutcome first = service.requestTopUp(vaTopUp(customer, AMOUNT));
+        String firstRef = first.transaction().referenceNumber();
+
+        TopUpLimitExceededException blocked = assertThrows(
+            TopUpLimitExceededException.class,
+            () -> service.requestTopUp(vaTopUp(customer, AMOUNT))
+        );
+        TopUpOutcome cancelled = service.cancelTopUp(customer, firstRef);
+        TopUpOutcome second = service.requestTopUp(vaTopUp(customer, AMOUNT));
+
+        PaymentTransaction storedFirst = paymentTransactionRepository.findByReferenceNumber(firstRef).orElseThrow();
+        assertAll(
+            () -> assertEquals(0, VA_FEE.compareTo(storedFirst.adminFee())),
+            () -> assertEquals(TopUpLimitExceededException.PENDING_TOP_UP_COUNT, blocked.code()),
+            () -> assertEquals(firstRef, blocked.referenceNumber()),
+            () -> assertEquals(TransactionStatus.CANCELLED, cancelled.transaction().status()),
+            () -> assertEquals(TransactionStatus.CANCELLED, storedFirst.status()),
+            () -> assertEquals(TransactionStatus.PENDING, second.transaction().status())
+        );
     }
 
     @Test
@@ -374,7 +408,7 @@ class TopUpLedgerIntegrationTest {
         String customer = principal();
         BigDecimal first = new BigDecimal("1500000");
         TopUpService service = topUps(
-            new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> settled(reference, first))
+            new ScriptedGateway(TopUpLedgerIntegrationTest::accepted, reference -> settled(reference, first.add(VA_FEE)))
         );
         service.settle(service.requestTopUp(vaTopUp(customer, first)).transaction().referenceNumber());
 
@@ -426,17 +460,31 @@ class TopUpLedgerIntegrationTest {
     }
 
     private TopUpService topUps(PaymentGatewayPort gateway) {
-        return topUps(customerWalletRepository, gateway);
+        return topUpsWithPendingLimit(1, customerWalletRepository, gateway);
     }
 
-    private TopUpService topUps(CustomerWalletRepositoryPort customerWallets, PaymentGatewayPort gateway) {
+    private TopUpService topUpsWithPendingLimit(
+        int maxPending,
+        CustomerWalletRepositoryPort customerWallets,
+        PaymentGatewayPort gateway
+    ) {
         return new TopUpService(
             paymentTransactionRepository,
             customerWallets,
             gateway,
             transactionRunner,
             advisoryLock,
-            new TopUpLimits(LIMIT, LIMIT),
+            new TopUpLimits(
+                new BigDecimal("1000"),
+                new BigDecimal("20000"),
+                LIMIT,
+                LIMIT,
+                VA_FEE.stripTrailingZeros(),
+                70,
+                maxPending,
+                120,
+                15
+            ),
             alarms::add
         );
     }
@@ -502,6 +550,7 @@ class TopUpLedgerIntegrationTest {
                     PaymentTransaction.TransactionType.TOPUP,
                     PaymentMethod.MIDTRANS_VA,
                     AMOUNT,
+                    BigDecimal.ZERO,
                     TransactionStatus.PENDING,
                     "{\"transaction_status\":\"pending\"}",
                     createdAt,

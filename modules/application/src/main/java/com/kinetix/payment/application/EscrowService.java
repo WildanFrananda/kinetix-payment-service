@@ -785,6 +785,7 @@ public class EscrowService {
                 type,
                 PaymentTransaction.PaymentMethod.INTERNAL_WALLET,
                 amount,
+                BigDecimal.ZERO,
                 PaymentTransaction.TransactionStatus.SUCCESS,
                 null,
                 Instant.now(),

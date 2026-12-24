@@ -6,5 +6,6 @@ public record GatewayChargeRequest(
     String referenceNumber,
     long grossAmountRupiah,
     PaymentTransaction.PaymentMethod method,
-    VirtualAccountBank bank
+    VirtualAccountBank bank,
+    int expiryMinutes
 ) {}

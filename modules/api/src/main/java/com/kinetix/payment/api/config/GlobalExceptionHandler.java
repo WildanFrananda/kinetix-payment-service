@@ -11,6 +11,7 @@ import com.kinetix.payment.domain.exception.InsufficientBalanceException;
 import com.kinetix.payment.domain.exception.InvalidArgumentException;
 import com.kinetix.payment.domain.exception.NotificationRejectedException;
 import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
+import com.kinetix.payment.domain.exception.TopUpNotCancellableException;
 import com.kinetix.payment.domain.exception.TopUpNotFoundException;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -104,8 +105,22 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         body.put("error", ex.getMessage());
         body.put("code", ex.code());
         body.put("limit", ex.limit().toPlainString());
+        if (ex.referenceNumber() != null) {
+            body.put("referenceNumber", ex.referenceNumber());
+        }
 
         return ResponseEntity.status(HttpStatus.UNPROCESSABLE_CONTENT).body(body);
+    }
+
+    @ExceptionHandler(TopUpNotCancellableException.class)
+    public ResponseEntity<Map<String, String>> handleTopUpNotCancellable(TopUpNotCancellableException ex) {
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("error", ex.getMessage());
+        body.put("code", ex.code());
+        body.put("referenceNumber", ex.referenceNumber());
+        body.put("status", ex.currentStatus().name());
+
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
     @ExceptionHandler(NotificationRejectedException.class)

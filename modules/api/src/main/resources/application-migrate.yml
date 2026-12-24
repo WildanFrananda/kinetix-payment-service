@@ -7,6 +7,10 @@
 spring:
   main:
     web-application-type: none
+  datasource:
+    hikari:
+      data-source-properties:
+        options: "-c statement_timeout=120000"
   liquibase:
     enabled: true
     change-log: classpath:db/changelog/db.changelog-master.yaml

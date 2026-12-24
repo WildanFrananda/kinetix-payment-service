@@ -14,6 +14,7 @@ public record PaymentTransaction(
     TransactionType type,
     PaymentMethod method,
     BigDecimal amount,
+    BigDecimal adminFee,
     TransactionStatus status,
     String gatewayResponse,
     Instant createdAt,
@@ -22,6 +23,16 @@ public record PaymentTransaction(
     AttentionReason attentionReason
 ) {
     private static final int LEDGER_SCALE = 2;
+
+    public PaymentTransaction {
+        if (adminFee == null) {
+            adminFee = BigDecimal.ZERO.setScale(LEDGER_SCALE, RoundingMode.UNNECESSARY);
+        }
+
+        if (adminFee.signum() < 0) {
+            throw new InvalidArgumentException("admin fee cannot be negative");
+        }
+    }
 
     public enum TransactionType {
         TOPUP,
@@ -43,6 +54,7 @@ public record PaymentTransaction(
         SUCCESS,
         FAILED,
         EXPIRED,
+        CANCELLED,
         NEEDS_ATTENTION
     }
 
@@ -54,6 +66,18 @@ public record PaymentTransaction(
         VirtualAccountBank bank,
         BigDecimal amount
     ) {
+        return pendingTopUp(referenceNumber, principalId, idempotencyKey, method, bank, amount, BigDecimal.ZERO);
+    }
+
+    public static PaymentTransaction pendingTopUp(
+        String referenceNumber,
+        String principalId,
+        String idempotencyKey,
+        PaymentMethod method,
+        VirtualAccountBank bank,
+        BigDecimal amount,
+        BigDecimal adminFee
+    ) {
         return new PaymentTransaction(
             null,
             referenceNumber,
@@ -62,6 +86,7 @@ public record PaymentTransaction(
             TransactionType.TOPUP,
             method,
             amount.setScale(LEDGER_SCALE, RoundingMode.UNNECESSARY),
+            adminFee.setScale(LEDGER_SCALE, RoundingMode.UNNECESSARY),
             TransactionStatus.PENDING,
             null,
             Instant.now(),
@@ -69,6 +94,10 @@ public record PaymentTransaction(
             bank,
             null
         );
+    }
+
+    public BigDecimal totalChargedAmount() {
+        return amount.add(adminFee);
     }
 
     public boolean hasGatewayAnswer() {
@@ -84,6 +113,7 @@ public record PaymentTransaction(
             type,
             method,
             amount,
+            adminFee,
             status,
             response,
             createdAt,
@@ -147,6 +177,7 @@ public record PaymentTransaction(
             type,
             method,
             amount,
+            adminFee,
             outcome,
             response != null ? response : gatewayResponse,
             createdAt,

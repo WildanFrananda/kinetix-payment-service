@@ -11,6 +11,9 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
@@ -20,6 +23,10 @@ import org.springframework.web.servlet.HandlerMapping;
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)
 public class HttpRequestMetricsFilter extends OncePerRequestFilter {
+    private static final Logger LOG = LoggerFactory.getLogger(HttpRequestMetricsFilter.class);
+
+    private static final long SLOW_REQUEST_MS = 1_000L;
+
     private static final String REQUESTS = "kinetix.http.requests";
 
     private static final String REQUESTS_HELP =
@@ -82,6 +89,54 @@ public class HttpRequestMetricsFilter extends OncePerRequestFilter {
 
         duration(registry, method, route).record(elapsed, TimeUnit.NANOSECONDS);
         requests(registry, method, route, Integer.toString(status)).increment();
+
+        logRequest(request, method, route, status, TimeUnit.NANOSECONDS.toMillis(elapsed));
+    }
+
+    private static void logRequest(
+        HttpServletRequest request,
+        String method,
+        String route,
+        int status,
+        long durationMs
+    ) {
+        String loggedRoute = loggedRouteOf(request, route);
+        if (isSilentProbe(loggedRoute, status, durationMs)) {
+            return;
+        }
+
+        try (
+            MDC.MDCCloseable ignoredMethod = MDC.putCloseable("http_method", method);
+            MDC.MDCCloseable ignoredRoute = MDC.putCloseable("http_route", loggedRoute);
+            MDC.MDCCloseable ignoredStatus = MDC.putCloseable("http_status", Integer.toString(status));
+            MDC.MDCCloseable ignoredDuration = MDC.putCloseable("duration_ms", Long.toString(durationMs))
+        ) {
+            if (status >= HttpServletResponse.SC_INTERNAL_SERVER_ERROR || durationMs >= SLOW_REQUEST_MS) {
+                LOG.warn("HTTP {} {} -> {} ({}ms)", method, loggedRoute, status, durationMs);
+            } else {
+                LOG.info("HTTP {} {} -> {} ({}ms)", method, loggedRoute, status, durationMs);
+            }
+        }
+    }
+
+    private static boolean isSilentProbe(String loggedRoute, int status, long durationMs) {
+        if (status >= HttpServletResponse.SC_INTERNAL_SERVER_ERROR || durationMs >= SLOW_REQUEST_MS) {
+            return false;
+        }
+        return "/health".equals(loggedRoute)
+            || "/health/ready".equals(loggedRoute)
+            || "/metrics".equals(loggedRoute);
+    }
+
+    private static String loggedRouteOf(HttpServletRequest request, String route) {
+        if (!NO_ROUTE.equals(route)) {
+            return route;
+        }
+        String uri = request.getRequestURI();
+        if (uri == null || uri.isBlank()) {
+            return NO_ROUTE;
+        }
+        return uri.replace('\r', ' ').replace('\n', ' ');
     }
 
     static Timer duration(MeterRegistry registry, String method, String route) {
