@@ -112,7 +112,10 @@ Boot 3.5's last release carries Spring Framework 6.2.19, which has two critical 
 7.0.9, so payment is on Boot 4.1.1. Three things in that move are decisions rather than mechanics:
 
 - **gRPC is Boot's own** (`spring-boot-starter-grpc-server`), replacing net.devh, which was written for
-  Boot 3. mTLS is the `grpc-server` SSL bundle with `client-auth: require`.
+  Boot 3. mTLS is the `grpc-server` SSL bundle with `client-auth: require`. Since Boot 4.2 disabled gRPC
+  server reflection by default, `application.yml` sets `spring.grpc.server.reflection.enabled: true` so
+  allow-listed mTLS peers and the deployment trace/surface gates can probe
+  `grpc.reflection.v1.ServerReflection`.
 - **Boot's gRPC security auto-configuration is excluded.** With a `JwtDecoder` in the context it puts
   an interceptor on every gRPC call that demands an identity token. gRPC callers are services, admitted
   by mTLS and `PeerAuthorizationInterceptor`; tokens are for people, over HTTP. Leaving it on makes
