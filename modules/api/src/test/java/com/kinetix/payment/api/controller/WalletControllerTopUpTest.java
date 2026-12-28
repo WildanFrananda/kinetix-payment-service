@@ -10,6 +10,7 @@ import com.kinetix.payment.application.WalletService;
 import com.kinetix.payment.domain.entity.PaymentTransaction;
 import com.kinetix.payment.domain.entity.PaymentTransaction.PaymentMethod;
 import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus;
+import com.kinetix.payment.domain.entity.TopUpHistoryPage;
 import com.kinetix.payment.domain.exception.GatewayRefusedException;
 import com.kinetix.payment.domain.exception.GatewayUnavailableException;
 import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
@@ -240,6 +241,36 @@ class WalletControllerTopUpTest {
 
         mvc.perform(post(TOP_UP + "/TOPUP-404/cancel"))
             .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void historyEndpointReturnsPaginatedTopUpsWithNoStoreHeaderAndValidatesStatus() throws Exception {
+        PaymentTransaction settled = pending().concludedAs(TransactionStatus.SUCCESS, "mid-9", "{}");
+        when(topUpService.listTopUps(CUSTOMER, TransactionStatus.SUCCESS, 2, 10))
+            .thenReturn(new TopUpHistoryPage(java.util.List.of(settled), 2, 10, 11));
+
+        mvc.perform(get("/api/v1/payment/wallet/customer/topups?page=2&pageSize=10&status=success"))
+            .andExpect(status().isOk())
+            .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+            .andExpect(jsonPath("$.page").value(2))
+            .andExpect(jsonPath("$.pageSize").value(10))
+            .andExpect(jsonPath("$.totalCount").value(11))
+            .andExpect(jsonPath("$.items[0].referenceNumber").value("TOPUP-1"))
+            .andExpect(jsonPath("$.items[0].status").value("SUCCESS"))
+            .andExpect(jsonPath("$.items[0].amount").value(50000))
+            .andExpect(jsonPath("$.items[0].adminFee").value(4500))
+            .andExpect(jsonPath("$.items[0].totalAmount").value(54500))
+            .andExpect(jsonPath("$.items[0].paymentMethod").value("MIDTRANS_VA"))
+            .andExpect(jsonPath("$.items[0].bank").value("BCA"))
+            .andExpect(jsonPath("$.items[0].createdAt").isNotEmpty());
+
+        mvc.perform(get("/api/v1/payment/wallet/customer/topups?status=bogus"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.error").value("unknown top-up status: bogus"));
+
+        signInAs("seller");
+        mvc.perform(get("/api/v1/payment/wallet/customer/topups"))
+            .andExpect(status().isForbidden());
     }
 
     private static MockHttpServletRequestBuilder topUp(String idempotencyKey) {

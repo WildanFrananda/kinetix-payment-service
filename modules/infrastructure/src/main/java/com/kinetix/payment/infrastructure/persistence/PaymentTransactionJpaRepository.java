@@ -1,10 +1,13 @@
 package com.kinetix.payment.infrastructure.persistence;
 
+import com.kinetix.payment.domain.entity.PaymentTransaction;
 import jakarta.persistence.LockModeType;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 import org.springframework.data.domain.Limit;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
@@ -29,6 +32,21 @@ public interface PaymentTransactionJpaRepository extends JpaRepository<PaymentTr
     List<PaymentTransactionJpaEntity> findPendingTopUpsOlderThan(
         @Param("olderThan") Instant olderThan,
         Limit limit
+    );
+
+    @Query(
+        """
+            SELECT t FROM PaymentTransactionJpaEntity t
+            WHERE t.principalId = :principalId
+              AND t.type = com.kinetix.payment.domain.entity.PaymentTransaction.TransactionType.TOPUP
+              AND (:status IS NULL OR t.status = :status)
+            ORDER BY t.createdAt DESC, t.id DESC
+            """
+    )
+    Page<PaymentTransactionJpaEntity> findCustomerTopUps(
+        @Param("principalId") String principalId,
+        @Param("status") PaymentTransaction.TransactionStatus status,
+        Pageable pageable
     );
 
     @Query(
