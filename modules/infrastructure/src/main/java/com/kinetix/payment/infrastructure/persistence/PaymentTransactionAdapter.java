@@ -1,9 +1,12 @@
 package com.kinetix.payment.infrastructure.persistence;
 
 import com.kinetix.payment.domain.entity.PaymentTransaction;
+import com.kinetix.payment.domain.entity.TopUpHistoryPage;
 import com.kinetix.payment.domain.port.PaymentTransactionRepositoryPort;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Limit;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Component;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -41,6 +44,26 @@ public class PaymentTransactionAdapter implements PaymentTransactionRepositoryPo
         return jpaRepository.findPendingTopUpsOlderThan(olderThan, Limit.of(limit)).stream()
             .map(this::toDomain)
             .toList();
+    }
+
+    @Override
+    public TopUpHistoryPage findCustomerTopUps(
+        String principalId,
+        PaymentTransaction.TransactionStatus status,
+        int page,
+        int pageSize
+    ) {
+        Page<PaymentTransactionJpaEntity> result = jpaRepository.findCustomerTopUps(
+            principalId,
+            status,
+            PageRequest.of(page - 1, pageSize)
+        );
+        return new TopUpHistoryPage(
+            result.getContent().stream().map(this::toDomain).toList(),
+            page,
+            pageSize,
+            result.getTotalElements()
+        );
     }
 
     @Override

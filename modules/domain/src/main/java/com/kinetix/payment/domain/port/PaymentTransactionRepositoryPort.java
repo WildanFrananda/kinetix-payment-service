@@ -1,6 +1,7 @@
 package com.kinetix.payment.domain.port;
 
 import com.kinetix.payment.domain.entity.PaymentTransaction;
+import com.kinetix.payment.domain.entity.TopUpHistoryPage;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
@@ -14,6 +15,13 @@ public interface PaymentTransactionRepositoryPort {
     Optional<PaymentTransaction> findByPrincipalIdAndIdempotencyKey(String principalId, String idempotencyKey);
 
     List<PaymentTransaction> findPendingTopUpsOlderThan(Instant olderThan, int limit);
+
+    TopUpHistoryPage findCustomerTopUps(
+        String principalId,
+        PaymentTransaction.TransactionStatus status,
+        int page,
+        int pageSize
+    );
 
     BigDecimal pendingTopUpTotal(String principalId);
 

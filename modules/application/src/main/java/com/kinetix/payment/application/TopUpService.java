@@ -3,6 +3,7 @@ package com.kinetix.payment.application;
 import com.kinetix.payment.domain.entity.AttentionReason;
 import com.kinetix.payment.domain.entity.CustomerWallet;
 import com.kinetix.payment.domain.entity.PaymentTransaction;
+import com.kinetix.payment.domain.entity.TopUpHistoryPage;
 import com.kinetix.payment.domain.entity.PaymentTransaction.PaymentMethod;
 import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus;
 import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionType;
@@ -43,6 +44,9 @@ public class TopUpService {
     private static final Logger LOG = LoggerFactory.getLogger(TopUpService.class);
 
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[A-Za-z0-9._:-]{1,128}");
+
+    public static final int MAX_HISTORY_PAGE = 10_000;
+    public static final int MAX_HISTORY_PAGE_SIZE = 50;
 
     private static final String REFERENCE_PREFIX = "TOPUP-";
 
@@ -140,6 +144,27 @@ public class TopUpService {
     public TopUpOutcome findTopUp(String customerPrincipalId, String referenceNumber) {
         PaymentTransaction found = findOwnedTopUp(customerPrincipalId, referenceNumber);
         return new TopUpOutcome(found, instructionsFor(found), true);
+    }
+
+    public TopUpHistoryPage listTopUps(
+        String customerPrincipalId,
+        TransactionStatus status,
+        int page,
+        int pageSize
+    ) {
+        if (customerPrincipalId == null || customerPrincipalId.isBlank()) {
+            throw new InvalidArgumentException("a customer principal id is required");
+        }
+
+        if (page < 1 || page > MAX_HISTORY_PAGE) {
+            throw new InvalidArgumentException("page must be between 1 and " + MAX_HISTORY_PAGE);
+        }
+
+        if (pageSize < 1 || pageSize > MAX_HISTORY_PAGE_SIZE) {
+            throw new InvalidArgumentException("pageSize must be between 1 and " + MAX_HISTORY_PAGE_SIZE);
+        }
+
+        return transactions.findCustomerTopUps(customerPrincipalId, status, page, pageSize);
     }
 
     public TopUpOutcome cancelTopUp(String customerPrincipalId, String referenceNumber) {

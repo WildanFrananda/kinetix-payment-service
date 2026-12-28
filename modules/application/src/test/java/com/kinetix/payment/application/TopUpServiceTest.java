@@ -6,10 +6,12 @@ import com.kinetix.payment.domain.entity.PaymentTransaction;
 import com.kinetix.payment.domain.entity.PaymentTransaction.PaymentMethod;
 import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionStatus;
 import com.kinetix.payment.domain.entity.PaymentTransaction.TransactionType;
+import com.kinetix.payment.domain.entity.TopUpHistoryPage;
 import com.kinetix.payment.domain.exception.DuplicateIdempotencyKeyException;
 import com.kinetix.payment.domain.exception.GatewayRefusedException;
 import com.kinetix.payment.domain.exception.GatewayUnavailableException;
 import com.kinetix.payment.domain.exception.IdempotencyConflictException;
+import com.kinetix.payment.domain.exception.InvalidArgumentException;
 import com.kinetix.payment.domain.exception.TopUpLimitExceededException;
 import com.kinetix.payment.domain.exception.TopUpNotCancellableException;
 import com.kinetix.payment.domain.exception.TopUpNotFoundException;
@@ -1135,6 +1137,17 @@ class TopUpServiceTest {
             VA_FEE
         )
             .withGatewayResponse("mid-tx-1", VA_RESPONSE);
+    }
+
+    @Test
+    void listTopUpsDelegatesAndRefusesOutOfRangePagination() {
+        TopUpHistoryPage expected = new TopUpHistoryPage(List.of(), 1, 20, 0);
+        when(transactions.findCustomerTopUps(CUSTOMER, TransactionStatus.PENDING, 1, 20)).thenReturn(expected);
+
+        assertEquals(expected, service.listTopUps(CUSTOMER, TransactionStatus.PENDING, 1, 20));
+        assertThrows(InvalidArgumentException.class, () -> service.listTopUps(CUSTOMER, null, 0, 20));
+        assertThrows(InvalidArgumentException.class, () -> service.listTopUps(CUSTOMER, null, 1, 51));
+        assertThrows(InvalidArgumentException.class, () -> service.listTopUps("   ", null, 1, 20));
     }
 
     private void recorded(PaymentTransaction transaction) {
